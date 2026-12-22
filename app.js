@@ -230,6 +230,11 @@ function onAuthLost(fromToken) {
   showGate("这个私人链接已失效或已被重新生成。请让姐姐打开「分享给姐姐」，把最新链接发给你。", "invalid");
 }
 
+function showShell() {
+  $("#gate").classList.add("hidden");
+  $("#shell").classList.remove("hidden");
+}
+
 function showGate(message, kind = "idle") {
   closeAllDialogsForce();
   unlockBody();
