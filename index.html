@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="theme-color" content="#f6f0e4">
   <meta name="robots" content="noindex, nofollow, noarchive, nosnippet">
   <meta name="referrer" content="no-referrer">
@@ -385,6 +385,35 @@
     </div>
   </dialog>
 
+  <script>
+    // 手机软键盘：visualViewport 被键盘压缩（iOS Safari / Android resizes-visual）时，为顶层弹窗提供可见视口边界。
+    // 仅在键盘占用高度 > 120px、未缩放且宽度 ≤ 720px 时写 html.kb-open 与 --vv-*；不改动任何业务状态，也不读写凭据。
+    (function () {
+      var root = document.documentElement;
+      function syncKeyboardViewport() {
+        var vv = window.visualViewport;
+        if (!vv) return;
+        var keyboard = window.innerHeight - vv.height;
+        var active = keyboard > 120 && vv.scale < 1.05 && window.matchMedia("(max-width: 720px)").matches;
+        if (active) {
+          root.style.setProperty("--vv-top", Math.max(0, vv.offsetTop) + "px");
+          root.style.setProperty("--vv-left", Math.max(0, vv.offsetLeft) + "px");
+          root.style.setProperty("--vv-width", vv.width + "px");
+          root.style.setProperty("--vv-height", vv.height + "px");
+          root.classList.add("kb-open");
+        } else {
+          root.classList.remove("kb-open");
+        }
+      }
+      if (window.visualViewport) {
+        window.visualViewport.addEventListener("resize", syncKeyboardViewport);
+        window.visualViewport.addEventListener("scroll", syncKeyboardViewport);
+        window.addEventListener("resize", syncKeyboardViewport);
+        window.addEventListener("orientationchange", function () { setTimeout(syncKeyboardViewport, 150); });
+        syncKeyboardViewport();
+      }
+    })();
+  </script>
   <script src="config.js"></script>
   <script type="module" src="app.js"></script>
 </body>

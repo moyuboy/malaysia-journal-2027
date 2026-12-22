@@ -3,8 +3,8 @@ import {
   computeLedger, validateExpenseInput, isValidCalendarDate, parseScheduleInput,
 } from "./js/finance.js";
 import {
-  LUNAR, ROUTE, esc, icon, parseYmd, ymdOf, dateShort, weekdayOf,
-  initials, getTheme, prefersReducedMotion,
+  ROUTE, esc, icon, parseYmd, ymdOf, dateShort, weekdayOf,
+  initials, getTheme, getLunar, prefersReducedMotion,
 } from "./js/ui.js";
 import { createApiClient } from "./js/api.js";
 
@@ -17,7 +17,11 @@ const MAX_FILES_PER_BATCH = 20;
 const api = createApiClient({ baseUrl: API_BASE, getToken: () => token });
 
 /* ---------------- 会话与状态（状态字段尽量单一职责） ---------------- */
-let token = window.__BOOT_TOKEN__ || sessionStorage.getItem(TOKEN_KEY) || "";
+/** 新标签页优先用 sessionStorage；浏览器重启/新会话则回退 localStorage，兑现「记住设备，免重发链接」。 */
+function readStoredToken() {
+  try { return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY) || ""; } catch (_) { return ""; }
+}
+let token = window.__BOOT_TOKEN__ || readStoredToken();
 if (window.__BOOT_TOKEN__) { try { delete window.__BOOT_TOKEN__; } catch (_) {} }
 let state = null;
 let currentRev = 0;
@@ -41,17 +45,24 @@ let uploadBusy = false;
 let uploadAbort = null;
 let selectedPhotosForRetry = null; // 本批次失败/未完成文件队列
 let rateCache = {}; // 本次记账弹窗内按币种暂存的汇率，防止切走再切回被覆盖
+let rateCacheLastCode = ""; // 汇率输入框当前值对应的币种，切币种时据此回存旧汇率
 
 let editingDayId = null;
 let editingExpenseId = null;
 let editingPhotoId = null;
 let lastTrigger = null; // 记录触发弹窗的 DOM 目标，关闭后恢复焦点
+let lastTriggerKey = null; // 触发入口的稳定标识（哪条账/哪一天/哪张照片），重绘后据此找回新节点
+let restoreFocusTimer = null;
 
 // 签名 URL 缓存：{ url, fetchedAt }；有效期按后端 600s 提前 120s 过期。
 const photoUrls = new Map();
 const photoRetryCount = new Map();
 let mediaObserver = null;
 let photoRenderSignature = "";
+let activeMediaRequests = 0;
+const mediaQueue = [];
+const PHOTO_RETRY_LIMIT = 2; // 失败后最多自动重试 2 次（首次 + 2 次重试 = 3 次尝试）
+const PHOTO_RETRY_DELAY_MS = 800;
 
 let confirmResolver = null;
 let lockBodyScrollY = null;
@@ -67,7 +78,7 @@ function getCategory(name) {
 }
 function getPeopleLabel() {
   const ps = state?.trip?.participants || [];
-  return ps.length === 2 ? `${ps[0].name}和${ps[1].name}` : "我和姐姐";
+  return ps.length === 2 ? `${ps[0].name}和${ps[1].name}` : "我们";
 }
 function prefersMotionSafeBehavior() { return prefersReducedMotion() ? "auto" : "smooth"; }
 
@@ -140,6 +151,7 @@ function openDialog(id, trigger = null) {
     const active = document.activeElement;
     if (active && active !== document.body) lastTrigger = active;
   }
+  lastTriggerKey = describeFocusTrigger(lastTrigger);
   const s = ++dialogSeq;
   dialogSession.set(id, s);
   clearAlert(id);
@@ -169,15 +181,51 @@ function currentTargetIdFor(id) {
   if (id === "photoViewDialog") return editingPhotoId;
   return null;
 }
+/** 触发入口的稳定描述：列表重绘后仍能按数据 id 找回「同一条账 / 同一天 / 同一张照片」的新入口。 */
+function describeFocusTrigger(el) {
+  const ds = el?.dataset;
+  if (!ds) return null;
+  if (ds.editExpense) return { kind: "expense", id: ds.editExpense };
+  if (ds.editDay) return { kind: "day", id: ds.editDay, mobile: el.classList?.contains("mobile-edit") === true };
+  if (ds.photoId) return { kind: "photo", id: ds.photoId };
+  if (el.id) return { kind: "id", id: el.id };
+  return null;
+}
+function isVisibleFocusTarget(el) {
+  return Boolean(el && document.contains(el) && el.getClientRects().length > 0);
+}
+function findFocusTargetByKey(key) {
+  if (!key?.id) return null;
+  let candidates = [];
+  if (key.kind === "expense") candidates = $$(".expense-row[data-edit-expense]").filter((el) => el.dataset.editExpense === key.id);
+  else if (key.kind === "day") candidates = $$("[data-edit-day]").filter((el) => el.dataset.editDay === key.id);
+  else if (key.kind === "photo") candidates = $$("[data-photo-id]").filter((el) => el.dataset.photoId === key.id);
+  else if (key.kind === "id") { const el = document.getElementById(key.id); candidates = el ? [el] : []; }
+  if (key.kind === "day") {
+    const sameRole = candidates.find((el) => el.classList.contains("mobile-edit") === key.mobile && isVisibleFocusTarget(el));
+    if (sameRole) return sameRole;
+  }
+  return candidates.find(isVisibleFocusTarget) || null;
+}
 function restoreFocusSoon() {
-  setTimeout(() => {
-    if ($$("dialog[open]").length) return;
-    if (lastTrigger && document.contains(lastTrigger)) { lastTrigger.focus({ preventScroll: true }); return; }
-    // 若保存后原触发按钮已被列表重绘替换，优先聚焦同类的第一个可见编辑入口。
-    const visibleEdit = $$(".day-edit, .mobile-edit, .expense-row[data-edit-expense]").find((el) => el.offsetParent !== null);
-    const fallback = visibleEdit || $(".section-heading h2") || $("#main");
-    fallback.setAttribute("tabindex", "-1");
-    fallback.focus({ preventScroll: true });
+  clearTimeout(restoreFocusTimer);
+  const scheduledToken = token;
+  restoreFocusTimer = setTimeout(() => {
+    restoreFocusTimer = null;
+    if (scheduledToken !== token || $$("dialog[open]").length) return;
+    if (!state || $("#shell")?.classList.contains("hidden")) return; // 会话已失效时不和邀请门抢焦点
+    // 1) 原触发节点还在且可见（页头按钮 / FAB / 未被重绘的条目）：直接还原。
+    if (isVisibleFocusTarget(lastTrigger)) { lastTrigger.focus({ preventScroll: true }); return; }
+    // 2) 原节点被列表重绘替换：按数据 id 找「同一条」的新编辑入口，而不是随便挑第一个。
+    const keyed = findFocusTargetByKey(lastTriggerKey);
+    if (keyed) { keyed.focus({ preventScroll: true }); return; }
+    // 3) 原条目已被删除或入口已消失：才回退到当前可见的第一个编辑入口 / 标题 / 主区域。
+    const fallback = $$(".day-edit, .mobile-edit, .expense-row[data-edit-expense], .photo-card[data-photo-id]").find(isVisibleFocusTarget)
+      || $$(".section-heading h2").find(isVisibleFocusTarget) || $("#main") || document.body;
+    if (fallback) {
+      if (fallback !== document.body) fallback.setAttribute("tabindex", "-1");
+      fallback.focus({ preventScroll: true });
+    }
   }, 30);
 }
 function isDialogDirty(id) {
@@ -214,8 +262,11 @@ function closeAllDialogsForce() {
 function clearSensitiveCache() {
   photoUrls.clear();
   photoRetryCount.clear();
+  for (const img of $$("#photoContent img[data-photo-src]")) clearPhotoRetryTimer(img);
+  clearMediaQueue();
   clearPhotoPick();
   editingDayId = editingExpenseId = editingPhotoId = null;
+  lastTrigger = lastTriggerKey = null;
   if (uploadAbort) uploadAbort.abort();
   uploadBusy = false;
   $("#shareLinkInput").value = "";
@@ -223,6 +274,9 @@ function clearSensitiveCache() {
   $("#daysList").innerHTML = "";
   $("#ledgerContent").innerHTML = "";
   $("#photoContent").innerHTML = "";
+  // 渲染签名记录的是「上一次画出来的 DOM」；DOM 被清空后必须一并作废，否则同一份数据重新登录时会被跳过渲染。
+  daysSignature = ledgerSignature = metaSignature = "";
+  photoRenderSignature = "";
 }
 
 function onAuthLost(fromToken) {
@@ -235,7 +289,7 @@ function onAuthLost(fromToken) {
   state = null;
   currentRev = 0;
   clearSensitiveCache();
-  showGate("这个私人链接已失效或已被重新生成。请让姐姐打开「分享给姐姐」，把最新链接发给你。", "invalid");
+  showGate("这个私人链接已失效或已被重新生成。请让对方打开分享弹窗，把最新链接发给你。", "invalid");
 }
 
 function showShell() {
@@ -272,7 +326,7 @@ async function boot({ force = false } = {}) {
     persistToken(token);
     history.replaceState(null, "", location.pathname + location.search + "#itinerary");
   }
-  if (!token) { showGate("打开你和姐姐的专属邀请链接，就能一起写下这趟旅行。"); return; }
+  if (!token) { showGate("打开属于你们的专属邀请链接，就能一起写下这趟旅行。"); return; }
   try { localStorage.setItem(TOKEN_KEY, token); } catch (_) {} // 首次打开后记住设备，免每次重发链接
   if (!state) showGate("正在打开只属于你们的旅行手记…", "loading");
   setSync("syncing", "连接中");
@@ -283,6 +337,7 @@ async function boot({ force = false } = {}) {
     showShell();
     setActiveTabFromHash();
     renderAll();
+    observeAndHydratePhotos(); // 新会话/换 token 后，相册 DOM 可能沿用旧节点：重新观察尚未加载的图
     setSync("synced");
     schedulePoll();
   } catch (err) {
@@ -457,7 +512,7 @@ function renderDays() {
     const d = parseYmd(day.date);
     const index = days.findIndex((x) => x.id === day.id) + 1;
     const schedule = (day.schedule || []).map((item) => `<li><time>${esc(item.time || "")}</time><span class="dot-col" aria-hidden="true"></span><span class="sched-text">${esc(item.text)}</span></li>`).join("");
-    const lunarText = LUNAR[day.date] || "";
+    const lunarText = getLunar(day.date);
     return `<article class="day-card" id="day-${esc(day.id)}" style="--city:${theme.color};--city-soft:${theme.soft}">
       <div class="day-rail">
         <div class="rail-day-badge"><span class="day-index">DAY ${String(index).padStart(2, "0")}</span><span class="day-num">${String(d.getDate()).padStart(2, "0")}</span></div>
@@ -604,7 +659,7 @@ function renderLedger() {
     <div class="people-grid">${peopleHtml}</div>
     <div class="settle-panel">
       <div class="panel"><h3>这样结清最简单</h3><p class="panel-sub">只显示最少的转账步骤。谁「付给」谁，直接照这个转。</p>${settleHtml}</div>
-      <div class="panel guide"><h3>记账小提示</h3><p>• 付款人是实际掏钱的人；分摊人是一起承担这笔钱的人。</p><p>• 只给其中一个人买的东西，分摊只勾那一个人。</p><p>• 姐姐手机上记一笔，你的页面几秒内就会同步。</p></div>
+      <div class="panel guide"><h3>记账小提示</h3><p>• 付款人是实际掏钱的人；分摊人是一起承担这笔钱的人。</p><p>• 只给其中一个人买的东西，分摊只勾那一个人。</p><p>• 对方手机上记一笔，你的页面几秒内就会同步。</p></div>
     </div>
     <div class="ledger-list-head">
       <h3>花费明细 <small id="ledgerCountLabel">/ ${expenses.length} 笔</small></h3>
@@ -693,6 +748,7 @@ function openExpenseModal(id = null, trigger = null) {
   for (const code of Object.keys(CURRENCY_META)) rateCache[code] = String(state.trip.rates?.[code] || "");
   if (exp) { rateCache[exp.currency] = String(exp.rate); $("#expenseAmount").value = exp.amount; $("#expenseCurrency").value = exp.currency; $("#expenseRate").value = exp.rate; }
   else { $("#expenseAmount").value = ""; $("#expenseCurrency").value = "MYR"; $("#expenseRate").value = rateCache.MYR || "1.69"; }
+  rateCacheLastCode = $("#expenseCurrency").value; // 编辑非 MYR 账目时，首次切币种也要从当前币种回存旧汇率
   fillPeopleControls(exp?.payer || state.trip.participants[0].id, exp?.splitBetween);
   $("#expenseNote").value = exp?.note || "";
   syncRateLock(); updateExpensePreview();
@@ -824,6 +880,7 @@ function observeAndHydratePhotos() {
     }
   }, { rootMargin: "350px 0px" });
   for (const img of $$("#photoContent img[data-photo-src]")) {
+    if (img.classList.contains("loaded")) continue; // 已加载的图不必在切换视图/轮换链接后重复请求
     const pid = img.dataset.photoSrc;
     const cached = photoUrls.get(pid);
     if (cached && Date.now() - cached.fetchedAt < 8 * 60 * 1000) { applyImgSrc(img, cached.url); }
@@ -831,8 +888,6 @@ function observeAndHydratePhotos() {
   }
 }
 
-let activeMediaRequests = 0;
-const mediaQueue = [];
 function fetchPhotoUrl(pid, force = false) {
   const cached = photoUrls.get(pid);
   if (!force && cached && Date.now() - cached.fetchedAt < 8 * 60 * 1000) return Promise.resolve(cached.url);
@@ -841,42 +896,103 @@ function fetchPhotoUrl(pid, force = false) {
     drainMediaQueue();
   });
 }
+function clearMediaQueue() {
+  while (mediaQueue.length) {
+    const job = mediaQueue.shift();
+    const err = new Error("会话已重置");
+    err.code = "ABORTED";
+    job.reject(err);
+  }
+}
 function drainMediaQueue() {
   while (activeMediaRequests < 4 && mediaQueue.length) {
     const job = mediaQueue.shift();
+    const reqToken = token;
+    if (!reqToken) {
+      const err = new Error("会话已失效");
+      err.code = "ABORTED";
+      job.reject(err);
+      continue;
+    }
     activeMediaRequests += 1;
     api.getMediaUrl(job.pid)
-      .then(({ data }) => { photoUrls.set(job.pid, { url: data.url, fetchedAt: Date.now() }); job.resolve(data.url); })
-      .catch((err) => {
-        if (err.status === 401) { onAuthLost(token); job.reject(err); }
-        else job.reject(err);
+      .then(({ data }) => {
+        // 旧会话的迟到成功不写入新会话的缓存。
+        if (reqToken !== token) { const err = new Error("会话已更新"); err.code = "ABORTED"; job.reject(err); return; }
+        photoUrls.set(job.pid, { url: data.url, fetchedAt: Date.now() });
+        job.resolve(data.url);
       })
+      .catch((err) => { job.reject(err); }) // 401 交给持有 img/弹窗会话的调用方处理，避免旧请求误清新 token
       .finally(() => { activeMediaRequests -= 1; drainMediaQueue(); });
   }
 }
+
+/** 该 img 仍是当前会话里代表 pid 的在册节点？（防旧 onerror / 旧定时器干扰重渲染后的新 img 或新会话） */
+function isCurrentPhotoImg(img, pid, sessionToken) {
+  return sessionToken === token && Boolean(img) && document.contains(img) && img.dataset.photoSrc === pid;
+}
+function clearPhotoRetryTimer(img) {
+  if (img && img._photoRetryTimer) { clearTimeout(img._photoRetryTimer); img._photoRetryTimer = 0; }
+}
+function schedulePhotoRetry(img, pid, sessionToken) {
+  if (!isCurrentPhotoImg(img, pid, sessionToken)) return;
+  const tries = (photoRetryCount.get(pid) || 0) + 1;
+  photoRetryCount.set(pid, tries);
+  if (tries > PHOTO_RETRY_LIMIT) { showImgFail(img, pid); return; }
+  clearPhotoRetryTimer(img);
+  img._photoRetryTimer = setTimeout(() => {
+    img._photoRetryTimer = 0;
+    if (!isCurrentPhotoImg(img, pid, sessionToken)) return;
+    loadPhotoIntoElement(img).catch(() => {});
+  }, tries * PHOTO_RETRY_DELAY_MS);
+}
 function applyImgSrc(img, url) {
   const wrap = img.closest(".photo-image-wrap");
+  const pid = img.dataset.photoSrc;
+  const sessionToken = token;
   wrap?.querySelector(".photo-fail")?.classList.add("hidden");
-  img.addEventListener("load", () => { img.classList.add("loaded"); wrap?.classList.add("loaded"); }, { once: true });
+  clearPhotoRetryTimer(img);
+  if (img.getAttribute("src") === url && img.complete && img.naturalWidth > 0) {
+    img.onload = null; img.onerror = null;
+    photoRetryCount.set(pid, 0);
+    img.classList.add("loaded"); wrap?.classList.add("loaded");
+    return;
+  }
+  img.onload = () => {
+    if (!isCurrentPhotoImg(img, pid, sessionToken) || img.getAttribute("src") !== url) return;
+    photoRetryCount.set(pid, 0); // 只有图片真正解码成功才算恢复，避免「换 URL 成功但图片仍失败」时无限重试
+    img.classList.add("loaded"); wrap?.classList.add("loaded");
+  };
+  img.onerror = () => {
+    if (!isCurrentPhotoImg(img, pid, sessionToken) || img.getAttribute("src") !== url) return;
+    img.onload = null; img.onerror = null;
+    photoUrls.delete(pid); // 签名 URL 过期 / 图片请求失败：丢掉旧 URL，下次重新向 /api/media 取签名
+    schedulePhotoRetry(img, pid, sessionToken);
+  };
   img.src = url;
 }
 async function loadPhotoIntoElement(img) {
-  const pid = img.dataset.photoSrc;
+  const pid = img?.dataset?.photoSrc;
+  if (!pid || !document.contains(img)) return;
+  clearPhotoRetryTimer(img);
+  const sessionToken = token;
+  const seq = (img._photoLoadSeq || 0) + 1; // 同一 img 并发/迟到的旧请求不覆盖新结果
+  img._photoLoadSeq = seq;
   try {
     const url = await fetchPhotoUrl(pid);
-    if (!document.contains(img) || img.dataset.photoSrc !== pid) return;
-    const tries = photoRetryCount.get(pid) || 0;
-    photoRetryCount.set(pid, 0);
+    if (seq !== img._photoLoadSeq || !isCurrentPhotoImg(img, pid, sessionToken)) return;
     applyImgSrc(img, url);
   } catch (err) {
-    if (err.status === 401) return;
-    const tries = (photoRetryCount.get(pid) || 0) + 1;
-    photoRetryCount.set(pid, tries);
-    if (tries <= 2) { setTimeout(() => { if (document.contains(img)) loadPhotoIntoElement(img); }, tries * 800); return; }
-    showImgFail(img, pid);
+    if (seq !== img._photoLoadSeq) return;
+    if (err?.status === 401) { if (sessionToken === token) onAuthLost(sessionToken); return; }
+    if (!isCurrentPhotoImg(img, pid, sessionToken)) return;
+    schedulePhotoRetry(img, pid, sessionToken);
   }
 }
 function showImgFail(img, pid) {
+  if (!document.contains(img) || img.dataset.photoSrc !== pid) return;
+  clearPhotoRetryTimer(img);
+  img.onload = null; img.onerror = null;
   const wrap = img.closest(".photo-image-wrap");
   const fail = wrap?.querySelector(".photo-fail");
   if (fail) fail.classList.remove("hidden");
@@ -1057,6 +1173,7 @@ async function openPhotoView(id, trigger = null) {
   const photo = state.trip.photos.find((p) => p.id === id); if (!photo) return;
   editingPhotoId = id;
   const session = openDialog("photoViewDialog", trigger);
+  const sessionToken = token;
   const img = $("#photoViewImg"); img.removeAttribute("src"); img.classList.add("loading-placeholder");
   populatePhotoDaySelect($("#photoMetaDay"), photo.dayId || "");
   $("#photoMetaLocation").value = photo.location || ""; $("#photoMetaCaption").value = photo.caption || "";
@@ -1064,9 +1181,11 @@ async function openPhotoView(id, trigger = null) {
   try {
     const url = await fetchPhotoUrl(id);
     // 只有仍是「同一弹窗会话 + 同一照片 id」才赋值 src，杜绝 A 的慢图覆盖 B。
-    if (!isCurrentDialogSession("photoViewDialog", session, id)) return;
+    if (sessionToken !== token || !isCurrentDialogSession("photoViewDialog", session, id)) return;
     img.src = url; img.classList.remove("loading-placeholder");
   } catch (err) {
+    if (sessionToken !== token) return; // 旧会话的迟到失败不影响新会话
+    if (err?.status === 401) { onAuthLost(sessionToken); return; }
     if (isCurrentDialogSession("photoViewDialog", session, id)) notify(err.message || "照片加载失败，请稍后再试", "error", "photoViewDialog");
   }
 }
@@ -1106,7 +1225,7 @@ function inviteLink() {
 function openShare(trigger = null) {
   $("#shareLinkInput").value = inviteLink();
   $("#shareLinkInput").type = "password";
-  $("#shareStatus").textContent = "姐姐用手机或电脑打开同一个链接，就能和你看同一份实时内容。建议复制链接发送，不要截图含完整链接的画面。";
+  $("#shareStatus").textContent = "对方用手机或电脑打开同一个链接，就能和你看同一份实时内容。建议复制链接发送，不要截图含完整链接的画面。";
   $("#nativeShareBtn").style.display = navigator.share ? "" : "none";
   openDialog("shareDialog", trigger);
 }
@@ -1122,7 +1241,7 @@ async function copyShare() {
     } catch (_) { ok = false; }
   }
   if (ok) {
-    notify("已复制。把它私聊发给姐姐就可以一起编辑了。", "success", "shareDialog");
+    notify("已复制。把它私聊发给对方就可以一起编辑了。", "success", "shareDialog");
     $("#copyShareBtn").textContent = "已复制 ✓";
     setTimeout(() => { $("#copyShareBtn").textContent = "复制链接"; }, 1800);
   } else {
@@ -1137,7 +1256,7 @@ async function nativeShare() {
 async function rotateLink() {
   if (isMutating) return;
   const session = dialogSession.get("shareDialog");
-  const ok = await askConfirm("重新生成私人链接？", "旧链接会立刻失效，姐姐需要打开你发的新链接。已写下的行程、账本和照片都不会丢。", "生成新链接");
+  const ok = await askConfirm("重新生成私人链接？", "旧链接会立刻失效，对方需要打开你发的新链接。已写下的行程、账本和照片都不会丢。", "生成新链接");
   if (!ok) return;
   isMutating = true; setSync("syncing");
   try {
@@ -1147,7 +1266,8 @@ async function rotateLink() {
     clearLocalTokenIfMatches(reqToken);
     persistToken(token);
     photoUrls.clear();
-    if (isCurrentDialogSession("shareDialog", session)) { $("#shareLinkInput").value = inviteLink(); $("#shareStatus").textContent = "旧链接已失效。请把新链接私聊发给姐姐。"; }
+    observeAndHydratePhotos(); // 新 token 下重新取未加载照片的签名 URL，已加载的图不动
+    if (isCurrentDialogSession("shareDialog", session)) { $("#shareLinkInput").value = inviteLink(); $("#shareStatus").textContent = "旧链接已失效。请把新链接私聊发给对方。"; }
     toastAfterClose("新链接已生成，旧链接已失效");
     setSync("synced");
   } catch (err) {
@@ -1256,6 +1376,7 @@ function bindEvents() {
       if (dlg.id === "peopleDialog") markClean("peopleDialog");
       if (dlg.id === "photoUploadDialog" && !uploadBusy) { clearPhotoPick(); $("#uploadSubmitBtn").textContent = "上传并放进相册"; }
       if (dlg.id === "photoViewDialog") { editingPhotoId = null; $("#photoViewImg").removeAttribute("src"); markClean("photoViewDialog"); }
+      if (dlg.id !== "confirmDialog") restoreFocusSoon(); // 取消 / 关闭 / 保存后都尽量回到原来的那条入口
     });
   }
 
@@ -1314,10 +1435,10 @@ function bindEvents() {
   });
   $("#expenseCurrency").addEventListener("change", () => {
     const prevRate = $("#expenseRate").value;
-    const prevCode = rateCache.__lastCode || "MYR";
+    const prevCode = rateCacheLastCode || "MYR";
     rateCache[prevCode] = prevRate;
     const code = $("#expenseCurrency").value;
-    rateCache.__lastCode = code;
+    rateCacheLastCode = code;
     if (code !== prevCode) $("#expenseRate").value = code === "CNY" ? "1" : (rateCache[code] || String(state.trip.rates?.[code] || ""));
     rateCache[code] = $("#expenseRate").value;
     syncRateLock(); updateExpensePreview();
@@ -1335,7 +1456,12 @@ function bindEvents() {
     if (fail) {
       e.preventDefault();
       const wrap = fail.closest(".photo-image-wrap"), img = wrap?.querySelector("img[data-photo-src]");
-      if (img) { photoUrls.delete(img.dataset.photoSrc); photoRetryCount.set(img.dataset.photoSrc, 0); fail.classList.add("hidden"); loadPhotoIntoElement(img); }
+      if (img) {
+        const pid = img.dataset.photoSrc;
+        clearPhotoRetryTimer(img);
+        photoUrls.delete(pid); photoRetryCount.set(pid, 0); fail.classList.add("hidden");
+        loadPhotoIntoElement(img).catch(() => {});
+      }
       return;
     }
     if (e.target.closest('[data-action="add-photo"]')) { openPhotoUpload(e.target.closest("button")); return; }

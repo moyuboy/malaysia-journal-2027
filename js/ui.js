@@ -38,7 +38,14 @@ export function dateShort(ymd, { withYear = false } = {}) {
 }
 export function weekdayOf(ymd) { return WEEKDAYS[parseYmd(ymd).getDay()]; }
 export function initials(name) { return Array.from(String(name || "人").trim())[0] || "人"; }
-export function getTheme(day) { return CITY_THEMES[day?.city] || FALLBACK_THEME; }
+// 城市名来自用户可编辑的行程数据，必须只认自有键：constructor/__proto__ 等原型属性不能命中主题。
+export function getTheme(day) {
+  const city = day?.city;
+  return typeof city === "string" && Object.hasOwn(CITY_THEMES, city) ? CITY_THEMES[city] : FALLBACK_THEME;
+}
+export function getLunar(ymd) {
+  return typeof ymd === "string" && Object.hasOwn(LUNAR, ymd) ? LUNAR[ymd] : "";
+}
 export function prefersReducedMotion() {
   return typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
 }
