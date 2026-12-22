@@ -6,8 +6,27 @@
   <meta name="theme-color" content="#f6f0e4">
   <meta name="robots" content="noindex, nofollow, noarchive, nosnippet">
   <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' https://cloud1-d1g9c82fbbbbd6406-1504393417.ap-shanghai.app.tcloudbase.com; object-src 'none'; base-uri 'self'; form-action 'none';">
   <meta name="description" content="一本只属于我和姐姐的私人旅行手记。">
   <title>南洋十日 · 私人旅行手记</title>
+  <script>
+    // 在 HTML 解析阶段立即取走 #k= 并抹掉地址栏 fragment：不依赖外部 JS 下载成功。
+    (function () {
+      try {
+        var m = /^#(?:k|invite)=([^&]+)$/.exec(location.hash || "");
+        if (m) {
+          var token = decodeURIComponent(m[1]);
+          window.__BOOT_TOKEN__ = token;
+          sessionStorage.setItem("my2027journal.token", token);
+          var rest = location.hash.slice(m[0].length).replace(/^&/, "");
+          var nextHash = rest ? "#" + rest : "#itinerary";
+          history.replaceState(null, "", location.pathname + location.search + nextHash);
+        } else if (top !== self) {
+          top.location.href = location.href;
+        }
+      } catch (_) {}
+    })();
+  </script>
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -58,7 +77,7 @@
         <a href="#photos" class="tab-link" data-tab="photos"><svg><use href="#i-camera"/></svg><span>相册</span></a>
       </nav>
       <div class="top-actions">
-        <div id="syncPill" class="sync-pill" title="两人的修改会自动同步"><span class="sync-dot"></span><span id="syncText">正在连接</span></div>
+        <div id="syncPill" class="sync-pill" role="status" aria-live="polite" title="两人的修改会自动同步"><span class="sync-dot" aria-hidden="true"></span><span id="syncText">正在连接</span></div>
         <button type="button" class="btn btn-ink btn-small" id="shareTop"><svg><use href="#i-share"/></svg><span>分享给姐姐</span></button>
       </div>
     </header>
@@ -74,7 +93,10 @@
             <div class="route-line" id="routeLine" aria-label="旅行路线"></div>
             <div class="hero-meta">
               <div class="meta-item"><svg><use href="#i-calendar"/></svg><span><b id="dateRange"></b><small id="tripLength"></small></span></div>
-              <div class="meta-item"><svg><use href="#i-people"/></svg><span><b>我和姐姐</b><small>两个人的共享手记</small></span></div>
+              <button type="button" class="meta-item meta-item-button" id="peopleEntryBtn" title="点击修改你们两个人的称呼" aria-label="修改称呼，当前：我和姐姐">
+                <svg><use href="#i-people"/></svg>
+                <span><b id="peopleMetaLabel">我和姐姐</b><small>点击改称呼 · <svg class="tiny-pen"><use href="#i-edit"/></svg></small></span>
+              </button>
               <div class="meta-item countdown-item"><span class="countdown-num" id="countdownNum">—</span><span><b id="countdownLabel">距出发</b><small>天</small></span></div>
             </div>
           </div>
@@ -137,11 +159,11 @@
             <div>
               <div class="eyebrow">THE ITINERARY</div>
               <h2>十天的南洋，一天一天打开</h2>
-              <p>行程由我们共同编辑。改动会实时出现在你和姐姐的屏幕上。</p>
+              <p>行程由我们共同编辑。改动会同步到彼此的手机或电脑。</p>
             </div>
             <button type="button" class="btn btn-line" id="addDayBtn"><svg><use href="#i-plus"/></svg><span>添加一天</span></button>
           </div>
-          <div class="filter-row" id="dayFilters" role="tablist" aria-label="按城市筛选行程"></div>
+          <div class="filter-row" id="dayFilters" role="group" aria-label="按城市筛选行程"></div>
           <div id="daysList" class="days-list"></div>
           <div class="end-note"><span class="end-line"></span><svg><use href="#i-sparkle"/></svg><p>旅行会结束，一起看过的海会留下来。</p><span class="end-line"></span></div>
         </div>
@@ -153,7 +175,7 @@
             <div>
               <div class="eyebrow">TRAVEL LEDGER</div>
               <h2>一路花了多少，<br class="break-mobile">谁又替谁垫了付</h2>
-              <p>每一笔都算进总账。外币按记账时填写的汇率折成人民币，我和姐姐的账自动算清。</p>
+              <p id="ledgerSubtitle">每一笔都算进总账。外币按记账时填写的汇率折成人民币，两人的账自动算清。</p>
             </div>
             <button type="button" class="btn btn-coral" id="addExpenseBtn"><svg><use href="#i-plus"/></svg><span>记一笔花费</span></button>
           </div>
@@ -191,7 +213,7 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <!-- 行程编辑 -->
-  <dialog id="dayDialog" class="modal">
+  <dialog id="dayDialog" class="modal" aria-labelledby="dayModalTitle">
     <form method="dialog" id="dayForm" class="modal-form">
       <div class="modal-head">
         <div><div class="eyebrow" id="dayModalEyebrow">EDIT A DAY</div><h3 id="dayModalTitle">编辑这一天</h3></div>
@@ -215,6 +237,7 @@
         <label class="field"><span>当天安排 <small>每行一条，格式：时间｜安排</small></span><textarea id="daySchedule" rows="7" placeholder="08:30｜早餐&#10;10:00｜出门逛乔治市&#10;18:00｜晚饭"></textarea></label>
         <label class="field"><span>小提醒 <small>选填</small></span><textarea id="dayTip" rows="2" maxlength="500" placeholder="给自己和姐姐的一句提醒"></textarea></label>
       </div>
+      <div class="modal-alert hidden" id="dayAlert" role="alert"></div>
       <div class="modal-foot">
         <button type="button" class="btn btn-text danger hidden" id="deleteDayBtn"><svg><use href="#i-trash"/></svg>删除这一天</button>
         <span class="spacer"></span>
@@ -225,8 +248,8 @@
   </dialog>
 
   <!-- 记账 -->
-  <dialog id="expenseDialog" class="modal">
-    <form method="dialog" id="expenseForm" class="modal-form">
+  <dialog id="expenseDialog" class="modal" aria-labelledby="expenseModalTitle">
+    <form method="dialog" id="expenseForm" class="modal-form" novalidate>
       <div class="modal-head">
         <div><div class="eyebrow" id="expenseModalEyebrow">ADD AN EXPENSE</div><h3 id="expenseModalTitle">记一笔花费</h3></div>
         <button type="button" class="icon-btn" data-close="expenseDialog" aria-label="关闭"><svg><use href="#i-close"/></svg></button>
@@ -244,10 +267,11 @@
           <label class="field"><span>1 外币 = ? 人民币</span><input type="number" id="expenseRate" min="0.0001" step="0.0001" inputmode="decimal" required></label>
         </div>
         <p class="rate-hint" id="rateHint"></p>
-        <div class="field"><span>谁一起分摊？ <small>只勾参与这笔消费的人</small></span><div id="splitPicker" class="split-picker"></div></div>
+        <div class="field"><span id="splitLabel">谁一起分摊？ <small>只勾参与这笔消费的人</small></span><div id="splitPicker" class="split-picker" role="group" aria-labelledby="splitLabel"></div></div>
         <label class="field"><span>备注 <small>选填</small></span><input type="text" id="expenseNote" maxlength="300" placeholder="例如：两个人的早餐、已经按实际汇率换算"></label>
         <div class="split-preview" id="splitPreview">填上金额，就知道每个人该出多少。</div>
       </div>
+      <div class="modal-alert hidden" id="expenseAlert" role="alert"></div>
       <div class="modal-foot">
         <button type="button" class="btn btn-text danger hidden" id="deleteExpenseBtn"><svg><use href="#i-trash"/></svg>删除这笔</button>
         <span class="spacer"></span>
@@ -258,16 +282,17 @@
   </dialog>
 
   <!-- 账本成员（固定为我和姐姐两位，可改称呼） -->
-  <dialog id="peopleDialog" class="modal modal-small">
+  <dialog id="peopleDialog" class="modal modal-small" aria-labelledby="peopleModalTitle">
     <form method="dialog" id="peopleForm" class="modal-form">
       <div class="modal-head">
-        <div><div class="eyebrow">THE TWO OF US</div><h3>给账本里的两个人改名</h3></div>
+        <div><div class="eyebrow">THE TWO OF US</div><h3 id="peopleModalTitle">改你们两个人的称呼</h3></div>
         <button type="button" class="icon-btn" data-close="peopleDialog" aria-label="关闭"><svg><use href="#i-close"/></svg></button>
       </div>
       <div class="modal-body">
         <p class="form-note">目前是“我、姐姐”两位。改成你们习惯的称呼后，付款人、分摊和欠款都会一起更新；已有账目的金额不变。</p>
         <div id="peopleInputs" class="people-inputs"></div>
       </div>
+      <div class="modal-alert hidden" id="peopleAlert" role="alert"></div>
       <div class="modal-foot">
         <span class="spacer"></span><button type="button" class="btn btn-ghost" data-close="peopleDialog">取消</button><button type="submit" class="btn btn-ink">保存共享名单</button>
       </div>
@@ -275,16 +300,17 @@
   </dialog>
 
   <!-- 分享 -->
-  <dialog id="shareDialog" class="modal modal-small">
+  <dialog id="shareDialog" class="modal modal-small" aria-labelledby="shareModalTitle">
     <div class="modal-form">
       <div class="modal-head">
-        <div><div class="eyebrow">PRIVATE INVITATION</div><h3>只把链接发给姐姐</h3></div>
+        <div><div class="eyebrow">PRIVATE INVITATION</div><h3 id="shareModalTitle">只把链接发给姐姐</h3></div>
         <button type="button" class="icon-btn" data-close="shareDialog" aria-label="关闭"><svg><use href="#i-close"/></svg></button>
       </div>
       <div class="modal-body">
         <div class="share-art"><svg><use href="#i-sparkle"/></svg><span>一把只交给你和姐姐的钥匙</span></div>
         <p class="share-explain">这是一条<b>私人邀请链接</b>。打开它就能查看并编辑同一份行程、账本和照片，不需要注册。链接里带着进门钥匙，请只转给姐姐，不要发到群里或公开平台。</p>
-        <div class="share-link-box"><input type="text" id="shareLinkInput" readonly aria-label="私人邀请链接"><button type="button" class="btn btn-ink btn-small" id="copyShareBtn">复制链接</button></div>
+        <div class="share-link-box"><input type="password" id="shareLinkInput" readonly autocomplete="off" aria-label="私人邀请链接（默认隐藏防截图泄露）"><button type="button" class="icon-btn" id="toggleShareVis" aria-label="显示或隐藏链接">👁</button><button type="button" class="btn btn-ink btn-small" id="copyShareBtn">复制链接</button></div>
+        <p class="modal-alert hidden" id="shareAlert" role="alert"></p>
         <div class="share-actions"><button type="button" class="btn btn-line" id="nativeShareBtn"><svg><use href="#i-share"/></svg>用系统分享</button><button type="button" class="btn btn-text" id="rotateBtn">重新生成链接</button></div>
         <p class="small-note" id="shareStatus">姐姐用手机或电脑打开同一个链接，就能和你看同一份实时内容。</p>
       </div>
@@ -292,18 +318,18 @@
   </dialog>
 
   <!-- 上传照片 -->
-  <dialog id="photoUploadDialog" class="modal">
+  <dialog id="photoUploadDialog" class="modal" aria-labelledby="photoUploadTitle">
     <form method="dialog" id="photoUploadForm" class="modal-form">
       <div class="modal-head">
-        <div><div class="eyebrow">ADD POSTCARDS</div><h3>收下几帧风景</h3></div>
+        <div><div class="eyebrow">ADD POSTCARDS</div><h3 id="photoUploadTitle">收下几帧风景</h3></div>
         <button type="button" class="icon-btn" data-close="photoUploadDialog" aria-label="关闭"><svg><use href="#i-close"/></svg></button>
       </div>
       <div class="modal-body">
-        <input type="file" id="photoInput" accept="image/jpeg,image/png,image/webp,image/*" multiple hidden>
+        <input type="file" id="photoInput" accept="image/jpeg,image/png,image/webp" multiple hidden>
         <button type="button" id="photoDrop" class="photo-drop">
           <span class="drop-icon"><svg><use href="#i-image"/></svg></span>
           <strong>点这里选择照片</strong>
-          <small>可一次选多张 · JPG / PNG / WebP · 会自动压缩到适合网页的大小</small>
+          <small>每批最多 20 张 · JPG / PNG / WebP（HEIC 请先导出为 JPG）· 自动压缩到适合网页的大小</small>
         </button>
         <div id="photoPickList" class="photo-pick-list hidden"></div>
         <div class="form-grid two">
@@ -313,6 +339,7 @@
         <label class="field"><span>给这组照片写一句备注 <small>每张之后还能单独改</small></span><input type="text" id="photoCaption" maxlength="160" placeholder="例如：午后的骑楼，和一场刚好落下的雨"></label>
         <div class="upload-progress hidden" id="uploadProgress"><div class="progress-track"><span id="progressBar"></span></div><p id="progressText"></p></div>
       </div>
+      <div class="modal-alert hidden" id="photoAlert" role="alert"></div>
       <div class="modal-foot">
         <span class="spacer"></span><button type="button" class="btn btn-ghost" data-close="photoUploadDialog">取消</button><button type="submit" class="btn btn-ink" id="uploadSubmitBtn">上传并放进相册</button>
       </div>
@@ -320,10 +347,10 @@
   </dialog>
 
   <!-- 查看 / 编辑单张照片 -->
-  <dialog id="photoViewDialog" class="modal modal-photo">
+  <dialog id="photoViewDialog" class="modal modal-photo" aria-labelledby="photoViewTitle">
     <div class="modal-form">
       <div class="modal-head">
-        <div><div class="eyebrow">A MOMENT TO KEEP</div><h3>这一帧，留给以后</h3></div>
+        <div><div class="eyebrow">A MOMENT TO KEEP</div><h3 id="photoViewTitle">这一帧，留给以后</h3></div>
         <button type="button" class="icon-btn" data-close="photoViewDialog" aria-label="关闭"><svg><use href="#i-close"/></svg></button>
       </div>
       <div class="photo-view-body">
@@ -338,13 +365,14 @@
             <button type="button" class="btn btn-text danger" id="deletePhotoBtn"><svg><use href="#i-trash"/></svg>删除照片</button>
             <button type="submit" class="btn btn-ink">保存这张的备注</button>
           </div>
+          <p class="modal-alert hidden" id="photoViewAlert" role="alert"></p>
         </form>
       </div>
     </div>
   </dialog>
 
   <!-- 确认弹窗 -->
-  <dialog id="confirmDialog" class="modal modal-confirm">
+  <dialog id="confirmDialog" class="modal modal-confirm" aria-labelledby="confirmTitle" aria-describedby="confirmText">
     <div class="modal-form">
       <div class="modal-body confirm-body">
         <div class="confirm-icon"><svg><use href="#i-trash"/></svg></div>

@@ -1,246 +1,446 @@
 import {
   CATEGORIES, CURRENCY_META, currencyOf, formatMoney, formatCny,
-  computeLedger, allocateShare, previewExpense,
+  computeLedger, validateExpenseInput, isValidCalendarDate, parseScheduleInput,
 } from "./js/finance.js";
 import {
-  LUNAR, ROUTE, WEEKDAYS, esc, icon, parseYmd, ymdOf, dateShort, weekdayOf,
-  initials, getTheme, getCategory,
+  LUNAR, ROUTE, esc, icon, parseYmd, ymdOf, dateShort, weekdayOf,
+  initials, getTheme, prefersReducedMotion,
 } from "./js/ui.js";
+import { ApiError } from "./js/api.js";
+import { createApiClient } from "./js/api.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 const API_BASE = (window.TRIP_CONFIG && window.TRIP_CONFIG.apiBase) || "";
 const TOKEN_KEY = "my2027journal.token";
-let token = localStorage.getItem(TOKEN_KEY) || "";
+const MAX_FILES_PER_BATCH = 20;
+
+const api = createApiClient({ baseUrl: API_BASE, getToken: () => token });
+
+/* ---------------- 会话与状态（状态字段尽量单一职责） ---------------- */
+let token = window.__BOOT_TOKEN__ || sessionStorage.getItem(TOKEN_KEY) || "";
 let state = null;
 let currentRev = 0;
-let activeTab = "itinerary";
 let cityFilter = "全部";
 let ledgerFilters = { category: "全部", payer: "全部" };
 let photoGroupMode = "day";
-let editingDayId = null;
-let editingExpenseId = null;
-let editingPhotoId = null;
 let selectedCategory = "餐饮";
-let selectedFiles = [];
-let pickUrls = [];
 let isMutating = false;
 let syncTimer = null;
 let syncInFlight = false;
-let lastSyncedAt = 0;
-let confirmResolver = null;
-let photoUrls = new Map();
+let pollAbort = null;
+let lastSyncNoticeAt = 0;
+
+let bootSeq = 0;
+let dialogSeq = 0;
+const dialogSession = new Map(); // dialogId -> sessionToken（每次打开 +1；关闭 +1 使在飞请求失效）
+
+let selectedFiles = [];
+let pickUrls = [];
 let uploadBusy = false;
+let uploadAbort = null;
+let selectedPhotosForRetry = null; // 本批次失败/未完成文件队列
+let rateCache = {}; // 本次记账弹窗内按币种暂存的汇率，防止切走再切回被覆盖
 
-/* --------------------------- basic helpers --------------------------- */
+let editingDayId = null;
+let editingExpenseId = null;
+let editingPhotoId = null;
+let lastTrigger = null; // 记录触发弹窗的 DOM 目标，关闭后恢复焦点
+
+// 签名 URL 缓存：{ url, fetchedAt }；有效期按后端 600s 提前 120s 过期。
+const photoUrls = new Map();
+const photoRetryCount = new Map();
+let mediaObserver = null;
+let photoRenderSignature = "";
+
+let confirmResolver = null;
+let lockBodyScrollY = null;
+
+/* ---------------- 基础工具 ---------------- */
 function getPerson(id) {
-  return (state?.trip.participants || []).find((p) => p.id === id) || { id, name: "未知", color: "#87918B", soft: "#EDF0ED" };
+  return (state?.trip?.participants || []).find((p) => p.id === id) || { id, name: "成员", color: "#647772", soft: "#EDF1EE" };
 }
-function toast(message, type = "success") {
-  const el = $("#toast");
-  el.textContent = message;
-  el.className = "toast show" + (type === "error" ? " error" : "");
-  clearTimeout(toast._t);
-  toast._t = setTimeout(() => { el.className = "toast"; }, 3200);
+function getCategory(name) {
+  return CATEGORIES.find((c) => c.name === name) || { name: name || "其他", glyph: "记", color: "#515B50", soft: "#EEF0EB" };
 }
-function setSync(mode) {
+function getPeopleLabel() {
+  const ps = state?.trip?.participants || [];
+  return ps.length === 2 ? `${ps[0].name}和${ps[1].name}` : "我和姐姐";
+}
+function prefersMotionSafeBehavior() { return prefersReducedMotion() ? "auto" : "smooth"; }
+
+/**
+ * 弹窗内的报错必须用内联提示：普通 fixed toast 在 <dialog> 的 top layer 下会被完全遮挡。
+ * 无弹窗打开时走全局 toast，且全局 toast 自动避开底部导航安全区。
+ */
+function notify(message, type = "success", dialogId = null) {
+  const activeDialog = dialogId ? document.getElementById(dialogId) : $$("dialog[open]").filter((d) => d.id !== "confirmDialog").pop();
+  const mapped = activeDialog ? ({ dayDialog: "#dayAlert", expenseDialog: "#expenseAlert", peopleDialog: "#peopleAlert", shareDialog: "#shareAlert", photoUploadDialog: "#photoAlert", photoViewDialog: "#photoViewAlert" })[activeDialog.id] : null;
+  const alertEl = mapped ? $(mapped) : null;
+  if (alertEl) {
+    alertEl.textContent = message;
+    alertEl.classList.remove("hidden");
+    alertEl.scrollIntoView({ block: "nearest", behavior: prefersMotionSafeBehavior() });
+  }
+  if (!alertEl || type === "success") {
+    const el = $("#toast");
+    el.textContent = message;
+    el.className = "toast show" + (type === "error" ? " error" : "");
+    clearTimeout(notify._t);
+    notify._t = setTimeout(() => { el.className = "toast"; }, type === "error" ? 4200 : 2800);
+  }
+}
+function clearAlert(dialogId) {
+  const map = { dayDialog: "#dayAlert", expenseDialog: "#expenseAlert", peopleDialog: "#peopleAlert", shareDialog: "#shareAlert", photoUploadDialog: "#photoAlert", photoViewDialog: "#photoViewAlert" };
+  const sel = map[dialogId];
+  const el = sel ? $(sel) : null;
+  if (el) { el.textContent = ""; el.classList.add("hidden"); }
+}
+
+function setSync(mode, customText = "") {
   const pill = $("#syncPill"), text = $("#syncText");
-  pill.classList.toggle("offline", mode === "offline");
-  pill.classList.toggle("syncing", mode === "syncing");
-  if (mode === "syncing") text.textContent = "正在保存…";
-  else if (mode === "offline") text.textContent = "离线 · 正在重连";
-  else if (mode === "synced") text.textContent = "已同步";
-  else text.textContent = "正在连接";
+  pill.classList.remove("offline", "syncing", "error");
+  const map = { syncing: ["syncing", "保存中"], error: ["error", "未保存"], offline: ["offline", "离线"], synced: ["", "已同步"] };
+  const [cls, label] = map[mode] || ["", mode];
+  if (cls) pill.classList.add(cls);
+  text.textContent = customText || label;
 }
 
-/* ------------------------------- API ------------------------------- */
-async function api(path, options = {}) {
-  const headers = { ...(options.headers || {}) };
-  if (token) headers.Authorization = "Bearer " + token;
-  const { rawBody, ...requestOptions } = options;
-  if (rawBody !== undefined) headers["Content-Type"] = rawBody.type || "application/octet-stream";
-  else if (requestOptions.body !== undefined) headers["Content-Type"] = "application/json";
-  let res;
-  try { res = await fetch(API_BASE + path, { ...requestOptions, headers, cache: "no-store", body: rawBody !== undefined ? rawBody : requestOptions.body }); }
-  catch (err) { const e = new Error("网络暂时不可用，请检查连接后重试"); e.offline = true; throw e; }
-  let data = null;
-  try { data = await res.json(); } catch (_) {}
-  if (!res.ok) {
-    const e = new Error((data && data.error) || `请求失败（${res.status}）`);
-    e.status = res.status;
-    throw e;
+function lockBody() {
+  if (lockBodyScrollY !== null) return;
+  lockBodyScrollY = window.scrollY;
+  document.body.classList.add("modal-open");
+  document.body.style.top = `-${lockBodyScrollY}px`;
+}
+function unlockBody() {
+  if (lockBodyScrollY === null) return;
+  const y = lockBodyScrollY;
+  lockBodyScrollY = null;
+  document.body.classList.remove("modal-open");
+  document.body.style.top = "";
+  window.scrollTo({ top: y, left: 0, behavior: "instant" });
+}
+function syncModalLockClass() {
+  const openNonConfirm = $$("dialog[open]").some((d) => d.id !== "confirmDialog");
+  if (openNonConfirm) lockBody(); else unlockBody();
+}
+
+/* ---------------- 弹窗会话生命周期 ---------------- */
+function openDialog(id, trigger = null) {
+  const d = document.getElementById(id);
+  if (!d) return 0;
+  if (trigger) lastTrigger = trigger;
+  else {
+    const active = document.activeElement;
+    if (active && active !== document.body) lastTrigger = active;
   }
-  return data;
+  const s = ++dialogSeq;
+  dialogSession.set(id, s);
+  clearAlert(id);
+  if (!d.open) d.showModal();
+  syncModalLockClass();
+  return s;
 }
-function applyState(payload) {
-  if (!payload || !payload.trip) return;
-  state = { trip: payload.trip };
-  currentRev = payload.rev;
-  lastSyncedAt = Date.now();
-  renderAll();
-  setSync("synced");
+function closeDialog(id, { force = false } = {}) {
+  const d = document.getElementById(id);
+  if (!d || !d.open) return true;
+  if (!force && isDialogDirty(id)) {
+    askConfirm("放弃未保存的修改？", "当前弹窗里的改动还没有保存，关闭后这些输入会丢失。", "放弃修改").then((ok) => { if (ok) closeDialog(id, { force: true }); });
+    return false;
+  }
+  dialogSession.set(id, ++dialogSeq); // 使挂在旧会话上的 await 回调失效，绝不误关新弹窗。
+  d.close();
+  syncModalLockClass();
+  return true;
 }
-async function refreshState({ silent = false } = {}) {
-  if (!token) return null;
+function isCurrentDialogSession(id, session, expectedTargetId = undefined) {
+  const d = document.getElementById(id);
+  return d?.open && dialogSession.get(id) === session && (expectedTargetId === undefined || currentTargetIdFor(id) === expectedTargetId);
+}
+function currentTargetIdFor(id) {
+  if (id === "dayDialog") return editingDayId;
+  if (id === "expenseDialog") return editingExpenseId;
+  if (id === "photoViewDialog") return editingPhotoId;
+  return null;
+}
+function restoreFocusSoon() {
+  setTimeout(() => {
+    if ($$("dialog[open]").length) return;
+    if (lastTrigger && document.contains(lastTrigger)) { lastTrigger.focus({ preventScroll: true }); return; }
+    const fallback = $(".section-heading h2") || $("#main");
+    fallback.setAttribute("tabindex", "-1");
+    fallback.focus({ preventScroll: true });
+  }, 30);
+}
+function isDialogDirty(id) {
+  const form = $(`#${id} form`);
+  if (id === "photoUploadDialog") {
+    if (uploadBusy) return true;
+    return selectedFiles.length > 0;
+  }
+  if (!form) return false;
+  return dialogSession.get("__dirty_" + id) === true || form.dataset.dirty === "1";
+}
+function markDirty(e) {
+  const dialog = e.target.closest("dialog");
+  if (dialog) dialog.dataset.dirty = "1";
+}
+function markClean(dialogId) { const d = document.getElementById(dialogId); if (d) d.dataset.dirty = "0"; }
+
+/* ---------------- 鉴权与启动（带代次保护，防旧 token 迟到 401 清新 token） ---------------- */
+function clearLocalTokenIfMatches(expected) {
   try {
-    const data = await api("/api/state", { method: "GET" });
-    if (!state || data.rev !== currentRev) applyState(data);
-    else setSync("synced");
-    return data;
-  } catch (err) {
-    if (err.status === 401) { onAuthLost(); return null; }
-    setSync("offline");
-    if (!silent && !state) showGate("暂时连不上这本手记。检查网络后再试一次。", "retry");
-    return null;
-  }
+    if (localStorage.getItem(TOKEN_KEY) === expected) localStorage.removeItem(TOKEN_KEY);
+    if (sessionStorage.getItem(TOKEN_KEY) === expected) sessionStorage.removeItem(TOKEN_KEY);
+  } catch (_) {}
 }
-function schedulePoll(ms = 3500) {
+function persistToken(value) {
+  try { sessionStorage.setItem(TOKEN_KEY, value); } catch (_) {}
+  try { localStorage.setItem(TOKEN_KEY, value); } catch (_) {}
+}
+function closeAllDialogsForce() {
+  if (confirmResolver) { const r = confirmResolver; confirmResolver = null; r(false); }
+  for (const d of $$("dialog[open]")) { dialogSession.set(d.id, ++dialogSeq); d.close(); }
+  syncModalLockClass();
+}
+function clearSensitiveCache() {
+  photoUrls.clear();
+  photoRetryCount.clear();
+  clearPhotoPick();
+  editingDayId = editingExpenseId = editingPhotoId = null;
+  if (uploadAbort) uploadAbort.abort();
+  uploadBusy = false;
+  $("#shareLinkInput").value = "";
+  const img = $("#photoViewImg"); img.removeAttribute("src");
+  $("#daysList").innerHTML = "";
+  $("#ledgerContent").innerHTML = "";
+  $("#photoContent").innerHTML = "";
+}
+
+function onAuthLost(fromToken) {
+  clearLocalTokenIfMatches(fromToken || token);
+  bootSeq += 1; // 使在飞的 boot / poll 全部作废
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(poll, ms);
-}
-async function poll() {
-  if (!state || !token) return;
-  if (document.hidden) { schedulePoll(5000); return; }
-  if (isMutating || syncInFlight || uploadBusy) { schedulePoll(1800); return; }
-  syncInFlight = true;
-  try {
-    const data = await api("/api/state", { method: "GET" });
-    if (data.rev > currentRev) { applyState(data); toast("姐姐更新了内容，已同步"); }
-    else if (data.rev === currentRev) setSync("synced");
-  } catch (err) {
-    if (err.status === 401) { onAuthLost(); return; }
-    setSync("offline");
-  } finally {
-    syncInFlight = false;
-    schedulePoll(3500);
-  }
-}
-function onAuthLost() {
-  clearTimeout(syncTimer);
+  pollAbort?.abort();
+  closeAllDialogsForce();
   token = "";
-  localStorage.removeItem(TOKEN_KEY);
   state = null;
-  showGate("这个私人链接已失效，可能被重新生成过。请向姐姐确认最新链接。", "invalid");
-}
-async function mutate(op, payload, successMessage) {
-  if (isMutating) { toast("正在保存上一条，稍等一下", "error"); return null; }
-  isMutating = true;
-  setSync("syncing");
-  try {
-    const data = await api("/api/mutate", { method: "POST", body: JSON.stringify({ baseRev: currentRev, op, payload }) });
-    applyState(data);
-    if (successMessage) toast(successMessage);
-    return data;
-  } catch (err) {
-    if (err.status === 401) { onAuthLost(); return null; }
-    if (err.status === 409) {
-      toast(err.message, "error");
-      await refreshState({ silent: true });
-      return null;
-    }
-    toast(err.message || "保存失败，请重试", "error");
-    setSync(state ? "synced" : "offline");
-    return null;
-  } finally { isMutating = false; }
+  currentRev = 0;
+  clearSensitiveCache();
+  showGate("这个私人链接已失效或已被重新生成。请让姐姐打开「分享给姐姐」，把最新链接发给你。", "invalid");
 }
 
-/* ---------------------------- gate and boot ---------------------------- */
 function showGate(message, kind = "idle") {
+  closeAllDialogsForce();
+  unlockBody();
   $("#shell").classList.add("hidden");
   $("#gate").classList.remove("hidden");
   $("#gateMessage").textContent = message;
   const action = $("#gateAction");
-  if (kind === "loading") action.innerHTML = `<span class="gate-loader" aria-label="正在打开"></span>`;
-  else if (kind === "retry") action.innerHTML = `<button type="button" class="btn btn-ink" id="gateRetry">重新连接</button>`;
-  else if (kind === "invalid") action.innerHTML = `<button type="button" class="btn btn-line" id="gateHome">使用新的邀请链接</button>`;
-  else action.innerHTML = "";
-  const retry = $("#gateRetry");
-  if (retry) retry.addEventListener("click", () => boot(token));
-  const home = $("#gateHome");
-  if (home) home.addEventListener("click", () => { location.href = location.pathname; });
-}
-function showShell() {
-  $("#gate").classList.add("hidden");
-  $("#shell").classList.remove("hidden");
-}
-async function boot(useToken = "") {
-  const frag = location.hash || "";
-  const match = /^#(?:k|invite)=([^&]+)$/.exec(frag);
-  if (match) {
-    try { token = decodeURIComponent(match[1]); } catch (_) { token = match[1]; }
-    localStorage.setItem(TOKEN_KEY, token);
-    history.replaceState(null, "", location.pathname + location.search + "#itinerary");
-  } else if (useToken) token = useToken;
-  if (!token) { showGate("打开你和姐姐的专属邀请链接，就能一起写下这趟旅行。"); return; }
-  if (!state) showGate("正在打开只属于你们的旅行手记…", "loading");
-  let data;
-  try { data = await api("/api/state", { method: "GET" }); }
-  catch (err) {
-    if (err.status === 401) { token = ""; localStorage.removeItem(TOKEN_KEY); showGate("这个私人链接无效或已失效，请向姐姐确认最新链接。", "invalid"); }
-    else if (err.offline) showGate("暂时连不上云端。检查网络后再试一次。", "retry");
-    else showGate("手记暂时打不开，请稍后再试。", "retry");
-    return;
+  action.innerHTML = "";
+  if (kind === "loading") {
+    action.innerHTML = `<span class="gate-loader" aria-label="正在打开"></span>`;
+  } else if (kind === "retry") {
+    const b = document.createElement("button"); b.type = "button"; b.className = "btn btn-ink"; b.textContent = "重新连接";
+    b.addEventListener("click", () => boot({ force: true })); action.appendChild(b);
+  } else if (kind === "invalid") {
+    const b = document.createElement("button"); b.type = "button"; b.className = "btn btn-line"; b.textContent = "打开新的邀请链接";
+    b.addEventListener("click", () => { location.href = location.pathname + location.search; }); action.appendChild(b);
   }
-  state = { trip: data.trip }; currentRev = data.rev; lastSyncedAt = Date.now();
-  showShell();
-  setActiveTabFromHash();
-  renderAll();
-  setSync("synced");
-  schedulePoll(3500);
 }
 
-/* ----------------------------- render all ----------------------------- */
+async function boot({ force = false } = {}) {
+  clearTimeout(syncTimer);
+  const seq = ++bootSeq;
+  // 支持通过链接 #k= 现场切换邀请码（即使之前已有 token）
+  const m = /^#(?:k|invite)=([^&]+)$/.exec(location.hash || "");
+  if (m) {
+    try { token = decodeURIComponent(m[1]); } catch (_) { token = m[1]; }
+    persistToken(token);
+    history.replaceState(null, "", location.pathname + location.search + "#itinerary");
+  }
+  if (!token) { showGate("打开你和姐姐的专属邀请链接，就能一起写下这趟旅行。"); return; }
+  if (!state) showGate("正在打开只属于你们的旅行手记…", "loading");
+  setSync("syncing", "连接中");
+  try {
+    const { data, reqToken } = await api.getState();
+    if (seq !== bootSeq || reqToken !== token) return; // 过期响应直接丢弃
+    applyState(data, { silent: true });
+    showShell();
+    setActiveTabFromHash();
+    renderAll();
+    setSync("synced");
+    schedulePoll();
+  } catch (err) {
+    if (seq !== bootSeq) return;
+    if (err.status === 401) { onAuthLost(token); return; }
+    setSync("offline");
+    if (!state) showGate(err.message || "暂时连不上这本手记，检查网络后再试一次。", "retry");
+  }
+}
+
+function schedulePoll(ms = 3500) {
+  clearTimeout(syncTimer);
+  if (!token) return;
+  syncTimer = setTimeout(poll, ms);
+}
+async function poll() {
+  if (!state || !token) return;
+  if (document.hidden || isMutating || uploadBusy || syncInFlight) { schedulePoll(2000); return; }
+  // 弹窗有未保存修改时只拉元数据更新视图（不会覆盖弹窗输入框），但仍要避免频繁闪烁。
+  syncInFlight = true;
+  const controller = new AbortController();
+  pollAbort = controller;
+  const startedWithToken = token;
+  try {
+    const { data, reqToken } = await api.getState({ signal: controller.signal });
+    if (reqToken !== token || reqToken !== startedWithToken) return;
+    if (data.rev > currentRev) applyState(data, { silent: true, remote: true });
+    else setSync("synced");
+  } catch (err) {
+    if (err.code === "ABORTED") return;
+    if (err.status === 401) { onAuthLost(startedWithToken); return; }
+    setSync("offline");
+  } finally {
+    syncInFlight = false;
+    schedulePoll();
+  }
+}
+
+/**
+ * 统一 mutation 执行器：返回 { ok, data } 或由调用者根据结果决定是否关闭弹窗。
+ * 不在这里顺手关闭弹窗，关闭判断交给打开时的 sessionId。
+ */
+async function mutate(op, payload, successMessage, dialogId = null) {
+  if (isMutating) { notify("正在保存上一条，请稍等一秒", "error", dialogId); return null; }
+  isMutating = true;
+  setSync("syncing");
+  try {
+    const { data } = await api.mutate(currentRev, op, payload);
+    applyState(data, { silent: true });
+    setSync("synced");
+    if (successMessage) notify(successMessage, "success", dialogId);
+    return data;
+  } catch (err) {
+    if (err.status === 401) { onAuthLost(token); return null; }
+    if (err.status === 409) {
+      await refreshAfterConflict(dialogId);
+      notify(err.message, "error", dialogId);
+      return null;
+    }
+    setSync("error");
+    notify(err.message || "保存失败，请重试", "error", dialogId);
+    return null;
+  } finally {
+    isMutating = false;
+  }
+}
+
+async function refreshAfterConflict(dialogId) {
+  try {
+    const { data } = await api.getState();
+    applyState(data, { silent: true });
+    setSync("synced");
+  } catch (err) {
+    if (err.status === 401) onAuthLost(token);
+    else setSync("offline");
+  }
+}
+
+function applyState(payload, { silent = true, remote = false } = {}) {
+  if (!payload?.trip) return;
+  state = { trip: payload.trip };
+  currentRev = payload.rev;
+  renderAll();
+  if (!silent) setSync("synced");
+  // 弹窗打开且关联的日期被对方删除时，把下拉框安全回退到「不指定日期」并提示。
+  if (remote) reconcileOpenDialogReferences();
+  if (remote) {
+    const now = Date.now();
+    if (now - lastSyncNoticeAt > 30000) { lastSyncNoticeAt = now; notify("对方更新了内容，已同步"); }
+  }
+}
+
+function reconcileOpenDialogReferences() {
+  const validDayIds = new Set(state.trip.days.map((d) => d.id));
+  for (const selId of ["#photoDay", "#photoMetaDay"]) {
+    const sel = $(selId);
+    if (sel && sel.closest("dialog")?.open && sel.value && !validDayIds.has(sel.value)) {
+      populatePhotoDaySelect(sel, "");
+      const dlg = sel.closest("dialog");
+      notify("原归属日期已被对方删除，已改为「不指定日期」，请确认后保存", "error", dlg.id);
+    }
+  }
+  if ($("#dayDialog").open && editingDayId && !state.trip.days.some((d) => d.id === editingDayId)) {
+    notify("这条行程刚被另一方删除，保存前请确认要作为新行程添加还是取消。", "error", "dayDialog");
+    $("#deleteDayBtn").classList.add("hidden");
+  }
+  if ($("#expenseDialog").open && editingExpenseId && !state.trip.expenses.some((e) => e.id === editingExpenseId)) {
+    notify("这笔账目刚被另一方删除，保存前请确认要作为新账目记一笔还是取消。", "error", "expenseDialog");
+    $("#deleteExpenseBtn").classList.add("hidden");
+  }
+}
+
+/* ---------------- 页面渲染（按内容签名减少无谓 DOM 重建与图片请求） ---------------- */
+let daysSignature = "", ledgerSignature = "", metaSignature = "";
 function renderAll() {
   if (!state) return;
+  const t = state.trip;
   renderTripMeta();
-  renderDays();
-  renderLedger();
-  renderPhotos();
+  const dSig = JSON.stringify([t.days, cityFilter]);
+  if (dSig !== daysSignature) { daysSignature = dSig; renderDays(); }
+  const lSig = JSON.stringify([t.expenses, t.participants, ledgerFilters, t.rates]);
+  if (lSig !== ledgerSignature) { ledgerSignature = lSig; renderLedger(); }
+  renderPhotosIfNeeded();
 }
+
 function renderTripMeta() {
   const t = state.trip;
   document.title = `${t.title} · 私人旅行手记`;
   $("#tripTitle").textContent = t.title;
   $("#tripSubtitle").textContent = t.subtitle;
   $("#tripIntro").textContent = t.intro;
-  const a = parseYmd(t.startDate), b = parseYmd(t.endDate);
+  const label = getPeopleLabel();
+  $("#peopleMetaLabel").textContent = label;
+  $("#peopleEntryBtn").setAttribute("aria-label", `修改称呼，当前：${label}`);
+  $("#ledgerSubtitle").textContent = `每一笔都算进总账。外币按记账时填写的汇率折成人民币，${label}的账自动算清。`;
+
+  const days = t.days || [];
+  const dates = days.map((d) => d.date).sort();
+  const startYmd = t.startDate < (dates[0] || t.startDate) ? t.startDate : (dates[0] || t.startDate);
+  const endYmd = t.endDate > (dates[dates.length - 1] || t.endDate) ? t.endDate : (dates[dates.length - 1] || t.endDate);
+  const a = parseYmd(startYmd), b = parseYmd(endYmd);
   $("#dateRange").textContent = `${a.getFullYear()}.${String(a.getMonth() + 1).padStart(2, "0")}.${String(a.getDate()).padStart(2, "0")} — ${String(b.getMonth() + 1).padStart(2, "0")}.${String(b.getDate()).padStart(2, "0")}`;
-  const totalDays = Math.round((parseYmd(t.endDate) - parseYmd(t.startDate)) / 86400000) + 1;
-  $("#tripLength").textContent = `${totalDays}天 · ${totalDays - 1}晚 · 两人共记`;
+  const totalDays = Math.max(1, Math.round((b - a) / 86400000) + 1);
+  $("#tripLength").textContent = `${totalDays}天 · ${Math.max(0, totalDays - 1)}晚 · 两人共记`;
   $("#routeLine").innerHTML = ROUTE.map((s) => `<span class="route-stop"><span class="stop-dot"></span>${esc(s)}</span>`).join("");
+
   const today = new Date(); today.setHours(0, 0, 0, 0);
   const start = parseYmd(t.startDate), end = parseYmd(t.endDate);
   const diff = Math.round((start - today) / 86400000);
   const box = $(".countdown-item");
-  box.classList.remove("started");
+  box.classList.toggle("started", diff <= 0);
   if (diff > 0) { $("#countdownNum").textContent = diff; $("#countdownLabel").textContent = "距出发"; box.querySelector("small").textContent = "天"; }
-  else if (today >= start && today <= end) {
-    const d = Math.round((today - start) / 86400000) + 1;
-    box.classList.add("started"); $("#countdownNum").textContent = `第${d}天`; $("#countdownLabel").textContent = "正在旅行"; box.querySelector("small").textContent = "";
-  } else {
-    box.classList.add("started"); $("#countdownNum").textContent = "珍藏"; $("#countdownLabel").textContent = "旅行已结束"; box.querySelector("small").textContent = "";
-  }
+  else if (today >= start && today <= end) { $("#countdownNum").textContent = `第${Math.round((today - start) / 86400000) + 1}天`; $("#countdownLabel").textContent = "正在旅行"; box.querySelector("small").textContent = ""; }
+  else { $("#countdownNum").textContent = "珍藏"; $("#countdownLabel").textContent = "旅行已结束"; box.querySelector("small").textContent = ""; }
 }
 
-/* ------------------------------- itinerary ------------------------------- */
 function renderDays() {
-  if (!state) return;
   const days = state.trip.days || [];
   const cities = [...new Set(days.map((d) => d.city))];
   if (cityFilter !== "全部" && !cities.includes(cityFilter)) cityFilter = "全部";
-  $("#dayFilters").innerHTML = [`<button type="button" class="filter-chip ${cityFilter === "全部" ? "active" : ""}" data-city="全部">全部行程 <span class="count">${days.length}</span></button>`]
-    .concat(cities.map((c) => `<button type="button" class="filter-chip ${cityFilter === c ? "active" : ""}" data-city="${esc(c)}">${esc(c)} <span class="count">${days.filter((d) => d.city === c).length}</span></button>`)).join("");
+  $("#dayFilters").innerHTML = [`<button type="button" class="filter-chip ${cityFilter === "全部" ? "active" : ""}" data-city="全部" aria-pressed="${cityFilter === "全部"}">全部行程 <span class="count">${days.length}</span></button>`]
+    .concat(cities.map((c) => `<button type="button" class="filter-chip ${cityFilter === c ? "active" : ""}" data-city="${esc(c)}" aria-pressed="${cityFilter === c}">${esc(c)} <span class="count">${days.filter((d) => d.city === c).length}</span></button>`)).join("");
   const filtered = days.filter((d) => cityFilter === "全部" || d.city === cityFilter);
   if (!filtered.length) {
-    $("#daysList").innerHTML = `<div class="empty-state"><div class="empty-icon">${icon("route")}</div><h3>这里还没有行程</h3><p>点右上角“添加一天”，写下第一天的计划。</p></div>`;
+    $("#daysList").innerHTML = `<div class="empty-state"><div class="empty-icon">${icon("route")}</div><h3>这里还没有行程</h3><p>点右上角「添加一天」，写下你们的计划。</p></div>`;
     return;
   }
   $("#daysList").innerHTML = filtered.map((day) => {
     const theme = getTheme(day);
     const d = parseYmd(day.date);
     const index = days.findIndex((x) => x.id === day.id) + 1;
-    const schedule = (day.schedule || []).map((item) => `<li><time>${esc(item.time || "")}</time><span class="dot-col"></span><span class="sched-text">${esc(item.text)}</span></li>`).join("");
-    const tip = day.tip ? `<div class="tip-box"><span>${esc(day.tip)}</span></div>` : "";
+    const schedule = (day.schedule || []).map((item) => `<li><time>${esc(item.time || "")}</time><span class="dot-col" aria-hidden="true"></span><span class="sched-text">${esc(item.text)}</span></li>`).join("");
     return `<article class="day-card" id="day-${esc(day.id)}" style="--city:${theme.color};--city-soft:${theme.soft}">
       <div class="day-rail">
         <span class="day-index">DAY ${String(index).padStart(2, "0")}</span>
@@ -262,82 +462,87 @@ function renderDays() {
           <div class="detail-pill stay">${icon("bed")}<span><small>STAY · 酒店</small><b>${esc(day.hotel || "未填写住宿")}</b></span></div>
         </div>
         ${schedule ? `<ol class="schedule">${schedule}</ol>` : `<p class="day-summary">这一天的安排还空着，点编辑写下来。</p>`}
-        <div class="day-bottom">${tip}<button type="button" class="day-edit" data-edit-day="${esc(day.id)}">${icon("edit")}编辑</button></div>
+        <div class="day-bottom">${day.tip ? `<div class="tip-box"><span>${esc(day.tip)}</span></div>` : ""}<button type="button" class="day-edit" data-edit-day="${esc(day.id)}">${icon("edit")}编辑</button></div>
       </div>
     </article>`;
   }).join("");
 }
-function parseScheduleInput(text) {
-  return String(text || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(0, 30).map((line) => {
-    let time = "", content = line;
-    const m = /^(\d{1,2}[:：]\d{2})\s*[｜|]\s*(.+)$/.exec(line);
-    if (m) { time = m[1].replace("：", ":"); content = m[2].trim(); }
-    return { time, text: content };
-  }).filter((x) => x.text);
-}
-function openDayModal(id = null) {
+
+function openDayModal(id = null, trigger = null) {
   editingDayId = id;
   const day = id ? state.trip.days.find((x) => x.id === id) : null;
-  $("#dayModalEyebrow").textContent = day ? "EDIT A DAY" : "A NEW DAY";
+  if (id && !day) { notify("这条行程已不存在", "error"); return; }
   $("#dayModalTitle").textContent = day ? "编辑这一天" : "再记下一天";
+  $("#dayModalEyebrow").textContent = day ? "EDIT A DAY" : "A NEW DAY";
+  const minD = state.trip.startDate, maxD = state.trip.endDate;
+  $("#dayDate").min = minD; $("#dayDate").max = maxD;
   if (day) {
     $("#dayDate").value = day.date; $("#dayCity").value = day.city; $("#dayRoute").value = day.route || ""; $("#dayCityEn").value = day.cityEn || "";
     $("#dayTitle").value = day.title; $("#daySummary").value = day.summary || ""; $("#dayFlight").value = day.flight || ""; $("#dayHotel").value = day.hotel || "";
     $("#daySchedule").value = (day.schedule || []).map((s) => s.time ? `${s.time}｜${s.text}` : s.text).join("\n");
     $("#dayTip").value = day.tip || "";
   } else {
-    const days = state.trip.days || [];
-    let nextDate = days.length ? parseYmd(days[days.length - 1].date) : parseYmd(state.trip.startDate);
-    nextDate.setDate(nextDate.getDate() + 1);
-    $("#dayDate").value = ymdOf(nextDate); $("#dayCity").value = ""; $("#dayRoute").value = ""; $("#dayCityEn").value = "";
+    const dates = state.trip.days.map((d) => d.date).sort();
+    const base = dates.length ? parseYmd(dates[dates.length - 1]) : parseYmd(state.trip.startDate);
+    base.setDate(base.getDate() + 1);
+    let suggested = ymdOf(base);
+    // 初始 10 天已排满时，默认沿用旅程内最后一天所在城市，提示用户调整日期。
+    if (suggested > maxD) suggested = maxD;
+    $("#dayDate").value = suggested; $("#dayCity").value = ""; $("#dayRoute").value = ""; $("#dayCityEn").value = "";
     $("#dayTitle").value = ""; $("#daySummary").value = ""; $("#dayFlight").value = "今日无航班"; $("#dayHotel").value = "";
     $("#daySchedule").value = ""; $("#dayTip").value = "";
   }
   $("#deleteDayBtn").classList.toggle("hidden", !day);
-  $("#dayDialog").showModal();
-  setTimeout(() => $(day ? "#dayTitle" : "#dayCity").focus(), 60);
-}
-async function submitDay(e) {
-  e.preventDefault();
-  const city = $("#dayCity").value.trim(), title = $("#dayTitle").value.trim();
-  if (!city || !title) { toast("请填写城市和当天主题", "error"); return; }
-  const day = {
-    id: editingDayId || undefined,
-    date: $("#dayDate").value,
-    city,
-    cityEn: $("#dayCityEn").value.trim(),
-    route: $("#dayRoute").value.trim() || city,
-    title,
-    summary: $("#daySummary").value.trim(),
-    flight: $("#dayFlight").value.trim(),
-    hotel: $("#dayHotel").value.trim(),
-    schedule: parseScheduleInput($("#daySchedule").value),
-    tip: $("#dayTip").value.trim(),
-  };
-  const result = await mutate("saveDay", { day }, editingDayId ? "这一天已更新" : "新的一天已加入行程");
-  if (result) { $("#dayDialog").close(); editingDayId = null; }
-}
-async function deleteCurrentDay() {
-  if (!editingDayId) return;
-  const day = state.trip.days.find((x) => x.id === editingDayId);
-  if (!day) return;
-  const attached = (state.trip.photos || []).filter((p) => p.dayId === editingDayId).length;
-  const ok = await askConfirm("删除这一天的行程？", `“${day.title}”会从共享行程中移除${attached ? `，${attached} 张关联照片会变成未指定日期` : ""}。其他账目不受影响。`, "确认删除");
-  if (!ok) return;
-  const result = await mutate("deleteDay", { id: editingDayId }, "这一天已删除");
-  if (result) { $("#dayDialog").close(); editingDayId = null; }
+  const session = openDialog("dayDialog", trigger);
+  markClean("dayDialog");
+  setTimeout(() => $(day ? "#dayTitle" : "#dayCity").focus(), 40);
 }
 
-/* -------------------------------- ledger -------------------------------- */
+async function submitDay(e) {
+  e.preventDefault();
+  const session = dialogSession.get("dayDialog");
+  let targetId = editingDayId;
+  if (targetId && !state.trip.days.some((d) => d.id === targetId)) {
+    const ok = await askConfirm("这一天已被对方删除", "你们打开的可能是对方刚刚删掉的一天。要不要作为新的一天重新添加？", "作为新的一天添加");
+    if (!ok || !isCurrentDialogSession("dayDialog", session, targetId)) return;
+    targetId = null; editingDayId = null;
+  }
+  const sched = parseScheduleInput($("#daySchedule").value);
+  if (!sched.ok) { notify(sched.error, "error", "dayDialog"); return; }
+  const day = {
+    date: $("#dayDate").value, city: $("#dayCity").value.trim(), cityEn: $("#dayCityEn").value.trim(),
+    route: $("#dayRoute").value.trim() || $("#dayCity").value.trim(), title: $("#dayTitle").value.trim(),
+    summary: $("#daySummary").value.trim(), flight: $("#dayFlight").value.trim(), hotel: $("#dayHotel").value.trim(),
+    schedule: sched.items, tip: $("#dayTip").value.trim(),
+  };
+  if (targetId) day.id = targetId;
+  const result = await mutate("saveDay", { day }, targetId ? "这一天已更新" : "新的一天已加入行程", "dayDialog");
+  if (result && isCurrentDialogSession("dayDialog", session)) {
+    markClean("dayDialog"); closeDialog("dayDialog", { force: true }); restoreFocusSoon();
+  }
+}
+
+async function deleteCurrentDay() {
+  if (!editingDayId) return;
+  const targetId = editingDayId, session = dialogSession.get("dayDialog");
+  const day = state.trip.days.find((x) => x.id === targetId);
+  if (!day) { closeDialog("dayDialog", { force: true }); notify("这一天已经被删除", "error"); return; }
+  const attached = (state.trip.photos || []).filter((p) => p.dayId === targetId).length;
+  const ok = await askConfirm("删除这一天的行程？", `「${day.title}」会从共享行程移除${attached ? `，${attached} 张照片会变成未指定日期` : ""}。`, "确认删除");
+  if (!ok || !isCurrentDialogSession("dayDialog", session, targetId)) return;
+  const result = await mutate("deleteDay", { id: targetId }, "这一天已删除", "dayDialog");
+  if (result && isCurrentDialogSession("dayDialog", session)) { markClean("dayDialog"); closeDialog("dayDialog", { force: true }); restoreFocusSoon(); }
+}
+
+/* ---------------- 账本 ---------------- */
 function bigMoney(cents) {
   const text = formatCny(Math.abs(cents));
   const dot = text.lastIndexOf(".");
-  const negative = cents < 0 ? "−" : "";
-  if (dot < 0) return `<span class="currency-symbol">¥</span><strong>${negative}${esc(text.slice(1))}</strong>`;
-  return `<span class="currency-symbol">¥</span><strong>${negative}${esc(text.slice(1, dot))}</strong><span class="cents">${esc(text.slice(dot))}</span>`;
+  const sign = cents < 0 ? "−" : "";
+  if (dot < 0) return `<span class="currency-symbol">¥</span><strong>${sign}${esc(text.slice(1))}</strong>`;
+  return `<span class="currency-symbol">¥</span><strong>${sign}${esc(text.slice(1, dot))}</strong><span class="cents">${esc(text.slice(dot))}</span>`;
 }
 function renderLedger() {
-  if (!state) return;
   const t = state.trip;
   const expenses = t.expenses || [];
   const ledger = computeLedger(expenses, t.participants);
@@ -346,521 +551,784 @@ function renderLedger() {
   const legend = categories.map(([name, cents]) => { const c = getCategory(name); return `<span><i style="background:${c.color}"></i>${esc(name)} ${(ledger.totalCnyCents ? cents / ledger.totalCnyCents * 100 : 0).toFixed(0)}%</span>`; }).join("");
   const bar = categories.map(([name, cents]) => `<span style="width:${Math.max(1, cents / Math.max(1, ledger.totalCnyCents) * 100).toFixed(2)}%;background:${getCategory(name).color}"></span>`).join("");
   const side = expenses.length
-    ? `<div class="eyebrow">SPENDING MIX</div><p>我和姐姐的共同花费，按类别拆开看。</p><div class="category-bar">${bar}</div><div class="category-legend">${legend}</div>`
-    : `<div class="eyebrow">HOW IT WORKS</div><p>记下谁付了钱、这笔钱由谁一起分。系统会自动算出垫付、应承担和谁欠谁。</p><button type="button" class="btn btn-small" data-action="add-expense">${icon("plus")}记下第一笔</button>`;
+    ? `<div class="eyebrow">SPENDING MIX</div><p>${esc(getPeopleLabel())}的共同花费，按类别拆开看。</p><div class="category-bar">${bar}</div><div class="category-legend">${legend}</div>`
+    : `<div class="eyebrow">HOW IT WORKS</div><p>记下谁付了钱、这笔钱由谁一起分。系统会自动算出垫付、应承担和谁欠谁。</p><button type="button" class="btn btn-small btn-cream" data-action="add-expense">${icon("plus")}记下第一笔</button>`;
   const peopleHtml = ledger.balances.map((p) => {
     const netClass = p.netCents > 0 ? "positive" : p.netCents < 0 ? "negative" : "zero";
     const netText = p.netCents > 0 ? `应收 ${formatCny(p.netCents)}` : p.netCents < 0 ? `应付 ${formatCny(-p.netCents)}` : "已两清";
-    return `<div class="person-card" style="--person:${p.color};--person-soft:${p.soft}">
-      <div class="person-head"><span class="avatar">${esc(initials(p.name))}</span><div><div class="person-name">${esc(p.name)}</div><div class="person-role">${p.netCents > 0 ? "垫付得比较多" : p.netCents < 0 ? "待还一点给对方" : "当前不用收付"}</div></div></div>
+    return `<div class="person-card" style="--person:${esc(p.color)};--person-soft:${esc(p.soft)}">
+      <div class="person-head"><span class="avatar" aria-hidden="true" style="background:${esc(p.color)}">${esc(initials(p.name))}</span><div><div class="person-name">${esc(p.name)}</div><div class="person-role">${p.netCents > 0 ? "垫付得比较多" : p.netCents < 0 ? "待还一点给对方" : "当前不用收付"}</div></div></div>
       <div class="person-lines"><div><span>已垫付</span><b>${formatCny(p.paidCents)}</b></div><div><span>应承担</span><b>${formatCny(p.owedCents)}</b></div></div>
       <div class="net-line ${netClass}">${netText}</div>
     </div>`;
   }).join("");
   let settleHtml = "";
-  if (!expenses.length) {
-    settleHtml = `<div class="settled">${icon("wallet")}还没有花费。记下第一笔，谁欠谁马上算给你看。</div>`;
-  } else if (!ledger.settlement.length) {
-    settleHtml = `<div class="settled">${icon("check")}太棒了，两个人目前彼此两清。</div>`;
-  } else {
+  if (!expenses.length) settleHtml = `<div class="settled">${icon("wallet")}还没有花费。记下第一笔，谁欠谁马上算给你看。</div>`;
+  else if (!ledger.settlement.length) settleHtml = `<div class="settled">${icon("check")}你们目前彼此两清。</div>`;
+  else {
     settleHtml = `<div class="transfer-list">` + ledger.settlement.map((tr) => {
       const from = getPerson(tr.from), to = getPerson(tr.to);
-      return `<div class="transfer"><span class="from"><span class="avatar" style="background:${from.color}">${esc(initials(from.name))}</span>${esc(from.name)}</span><span class="transfer-arrow">付给${icon("arrow")}</span><span class="to"><span class="avatar" style="background:${to.color}">${esc(initials(to.name))}</span>${esc(to.name)}</span><strong>${formatCny(tr.amountCents)}</strong></div>`;
+      return `<div class="transfer"><span class="from"><span class="avatar" aria-hidden="true" style="background:${esc(from.color)}">${esc(initials(from.name))}</span>${esc(from.name)}</span><span class="transfer-arrow">付给${icon("arrow")}</span><span class="to"><span class="avatar" aria-hidden="true" style="background:${esc(to.color)}">${esc(initials(to.name))}</span>${esc(to.name)}</span><strong>${formatCny(tr.amountCents)}</strong></div>`;
     }).join("") + `</div>`;
   }
-  const catOptions = ["全部", ...CATEGORIES.map((c) => c.name)];
-  const payerOptions = ["全部", ...t.participants.map((p) => p.name)];
+
+  const catOptions = [...new Set(["全部", ...CATEGORIES.map((c) => c.name), ...expenses.map((e) => e.category)])];
+  const payerIds = t.participants.map((p) => p.id);
   if (!catOptions.includes(ledgerFilters.category)) ledgerFilters.category = "全部";
-  if (!payerOptions.includes(ledgerFilters.payer)) ledgerFilters.payer = "全部";
-  const filterCats = normsCategorySet(expenses, "全部");
-  const filtered = expenses.filter((e) => {
-    if (ledgerFilters.category !== "全部" && e.category !== ledgerFilters.category) return false;
-    if (ledgerFilters.payer !== "全部" && getPerson(e.payer).name !== ledgerFilters.payer) return false;
-    return true;
-  }).sort((a, b) => b.date.localeCompare(a.date));
-  const listHtml = expenses.length ? `
-    <div class="ledger-list-head">
-      <h3>花费明细 <small>/ ${filtered.length} 笔</small></h3>
-      <div class="ledger-filter">
-        <select class="filter-select" id="catFilter" aria-label="按类别筛选">${catOptions.map((x) => `<option value="${esc(x)}" ${ledgerFilters.category === x ? "selected" : ""}>${x === "全部" ? "全部类别" : esc(x)}</option>`).join("")}</select>
-        <select class="filter-select" id="payerFilter" aria-label="按付款人筛选">${payerOptions.map((x) => `<option value="${esc(x)}" ${ledgerFilters.payer === x ? "selected" : ""}>${x === "全部" ? "全部付款人" : esc(x) + "付款"}</option>`).join("")}</select>
-      </div>
-    </div>
-    <div class="expenses">${filtered.length ? filtered.map(expenseRow).join("") : `<div class="empty-ledger"><h3>这个筛选下没有账目</h3><p>换一个类别或付款人看看。</p></div>`}</div>
-    <p class="rate-footnote">总花费按每笔记账时的汇率折算为人民币；外币金额仅作原始金额保留。分摊除不尽时，余下的 1 分按名单顺序记给前一位。</p>` : `
-    <div class="ledger-list-head"><h3>花费明细</h3></div>
-    <div class="empty-ledger"><div class="empty-icon">${icon("wallet")}</div><h3>第一笔，从今天开始记</h3><p>机票、酒店、一顿饭或一瓶水都可以。选好付款人和谁一起分摊，欠款会自己算出来。</p><button type="button" class="btn btn-coral" data-action="add-expense">${icon("plus")}记下第一笔花费</button></div>`;
+  if (ledgerFilters.payer !== "全部" && !payerIds.includes(ledgerFilters.payer)) ledgerFilters.payer = "全部";
+
   $("#ledgerContent").innerHTML = `
     <div class="total-card">
-      <div>
-        <div class="eyebrow">TOTAL SPENT · 总花费</div>
-        <div class="total-amount">${bigMoney(ledger.totalCnyCents)}</div>
-        <p class="total-meta">共 ${expenses.length} 笔花费 · 折算为人民币 · 我和姐姐共记</p>
-        ${currencyChips ? `<div class="currency-chips">${currencyChips}</div>` : ""}
-      </div>
+      <div><div class="eyebrow">TOTAL SPENT · 总花费</div><div class="total-amount">${bigMoney(ledger.totalCnyCents)}</div><p class="total-meta">共 ${expenses.length} 笔花费 · 折算为人民币</p>${currencyChips ? `<div class="currency-chips">${currencyChips}</div>` : ""}</div>
       <div class="total-side">${side}</div>
     </div>
     <div class="section-mini-title">两个人的账 <small>已垫付 − 应承担 = 应收 / 应付</small></div>
     <div class="people-grid">${peopleHtml}</div>
     <div class="settle-panel">
-      <div class="panel"><h3>这样结清最简单</h3><p class="panel-sub">只显示最少的转账步骤。“甲付给乙”即甲把欠款转给乙。</p>${settleHtml}</div>
-      <div class="panel guide"><h3>记账小提示</h3><p>• 付款人是实际掏钱的人；分摊人是一起承担这笔钱的人。</p><p>• 只给某一人买的东西，只勾那一个人。</p><p>• 姐姐在手机上记一笔，你的页面几秒内就会同步。</p></div>
+      <div class="panel"><h3>这样结清最简单</h3><p class="panel-sub">只显示最少的转账步骤。谁「付给」谁，直接照这个转。</p>${settleHtml}</div>
+      <div class="panel guide"><h3>记账小提示</h3><p>• 付款人是实际掏钱的人；分摊人是一起承担这笔钱的人。</p><p>• 只给其中一个人买的东西，分摊只勾那一个人。</p><p>• 姐姐手机上记一笔，你的页面几秒内就会同步。</p></div>
     </div>
-    ${listHtml}`;
+    <div class="ledger-list-head">
+      <h3>花费明细 <small id="ledgerCountLabel">/ ${expenses.length} 笔</small></h3>
+      <div class="ledger-filter">
+        <select class="filter-select" id="catFilter" aria-label="按类别筛选">${catOptions.map((x) => `<option value="${esc(x)}" ${ledgerFilters.category === x ? "selected" : ""}>${x === "全部" ? "全部类别" : esc(x)}</option>`).join("")}</select>
+        <select class="filter-select" id="payerFilter" aria-label="按付款人筛选"><option value="全部" ${ledgerFilters.payer === "全部" ? "selected" : ""}>全部付款人</option>${t.participants.map((p) => `<option value="${esc(p.id)}" ${ledgerFilters.payer === p.id ? "selected" : ""}>${esc(p.name)}付款</option>`).join("")}</select>
+      </div>
+    </div>
+    <div id="expenseListSlot"></div>`;
+  renderExpenseListOnly();
 }
-function normsCategorySet(expenses) { return new Set(["全部", ...expenses.map((e) => e.category)]); }
+function filteredExpenses() {
+  return (state.trip.expenses || []).filter((e) => {
+    if (ledgerFilters.category !== "全部" && e.category !== ledgerFilters.category) return false;
+    if (ledgerFilters.payer !== "全部" && e.payer !== ledgerFilters.payer) return false;
+    return true;
+  }).sort((a, b) => b.date.localeCompare(a.date) || String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+}
+function renderExpenseListOnly() {
+  const slot = $("#expenseListSlot");
+  if (!slot) return;
+  const expenses = state.trip.expenses || [], filtered = filteredExpenses();
+  $("#ledgerCountLabel") && ($("#ledgerCountLabel").textContent = `/ ${filtered.length} 笔`);
+  slot.innerHTML = expenses.length
+    ? `<div class="expenses">${filtered.length ? filtered.map(expenseRow).join("") : `<div class="empty-ledger"><h3>这个筛选下没有账目</h3><p>换一个类别或付款人看看。</p></div>`}</div><p class="rate-footnote">总花费按每笔记账时的汇率折算为人民币。分摊除不尽时，多出的 1 分按名单顺序记给前一位。</p>`
+    : `<div class="empty-ledger"><div class="empty-icon">${icon("wallet")}</div><h3>第一笔，从今天开始记</h3><p>机票、酒店、一顿饭或一瓶水都可以。选好付款人和谁一起分摊，欠款会自己算出来。</p><button type="button" class="btn btn-coral" data-action="add-expense">${icon("plus")}记下第一笔花费</button></div>`;
+}
 function expenseRow(e) {
   const c = getCategory(e.category), p = getPerson(e.payer);
   const allIds = state.trip.participants.map((x) => x.id);
-  const split = e.splitBetween || [];
-  const splitText = split.length === allIds.length && allIds.every((id) => split.includes(id)) ? `${split.length}人均摊` : `${split.map((id) => getPerson(id).name).join("、") || "未指定"}分摊`;
+  const validIds = new Set(allIds);
+  const split = [...new Set((e.splitBetween || []).filter((id) => validIds.has(id)))];
+  const effSplit = split.length ? split : allIds;
+  const isEven = effSplit.length === allIds.length && allIds.every((id) => effSplit.includes(id));
+  const splitText = isEven ? "两人均摊" : `${effSplit.map((id) => getPerson(id).name).join("、")}分摊`;
   const originalCents = Math.round(Number(e.amount) * 100);
   const sub = e.currency === "CNY" ? "人民币" : `≈ ${formatCny(e.cnyCents)}`;
-  return `<div class="expense-row" data-expense-id="${esc(e.id)}" style="--cat:${c.color};--cat-soft:${c.soft};--payer:${p.color};--payer-soft:${p.soft}">
+  return `<div class="expense-row" data-expense-id="${esc(e.id)}" style="--cat:${c.color};--cat-soft:${c.soft};--payer:${esc(p.color)};--payer-soft:${esc(p.soft)}">
     <div class="cat-icon">${esc(c.glyph)}</div>
     <div class="expense-main"><div class="expense-title">${esc(e.title)}</div>${e.note ? `<div class="expense-note">${esc(e.note)}</div>` : ""}</div>
-    <div class="expense-meta"><span>${esc(dateShort(e.date))}</span><span class="payer-chip">${esc(p.name)}付</span><span>${esc(splitText)}</span></div>
+    <div class="expense-meta"><span>${esc(dateShort(e.date, { withYear: true }))}</span><span class="payer-chip">${esc(p.name)}付</span><span>${esc(splitText)}</span></div>
     <div class="expense-amount"><b>${esc(formatMoney(originalCents, e.currency))}</b><small>${esc(sub)}</small></div>
     <div class="expense-actions"><button type="button" class="icon-btn" data-edit-expense="${esc(e.id)}" aria-label="编辑这笔花费">${icon("edit")}</button><button type="button" class="icon-btn" data-delete-expense="${esc(e.id)}" aria-label="删除这笔花费">${icon("trash")}</button></div>
   </div>`;
 }
 function renderExpenseCategories() {
-  $("#categoryPicker").innerHTML = CATEGORIES.map((c) => `<button type="button" class="cat-pick ${selectedCategory === c.name ? "active" : ""}" data-cat="${esc(c.name)}" style="--cat:${c.color};--cat-soft:${c.soft}"><i></i>${esc(c.name)}</button>`).join("");
+  $("#categoryPicker").innerHTML = CATEGORIES.map((c) => `<button type="button" class="cat-pick ${selectedCategory === c.name ? "active" : ""}" data-cat="${esc(c.name)}" aria-pressed="${selectedCategory === c.name}" style="--cat:${c.color};--cat-soft:${c.soft}"><i></i>${esc(c.name)}</button>`).join("");
 }
 function fillPeopleControls(selectedPayer, selectedSplit) {
   const people = state.trip.participants;
   $("#expensePayer").innerHTML = people.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
-  $("#expensePayer").value = selectedPayer || people[0].id;
-  const split = selectedSplit && selectedSplit.length ? selectedSplit : people.map((p) => p.id);
-  $("#splitPicker").innerHTML = people.map((p) => `<label class="split-person ${split.includes(p.id) ? "checked" : ""}" style="--person:${p.color};--person-soft:${p.soft}"><input type="checkbox" value="${esc(p.id)}" ${split.includes(p.id) ? "checked" : ""}><span class="avatar" style="background:${p.color}">${esc(initials(p.name))}</span><span>${esc(p.name)}</span><span class="checkmark">${icon("check")}</span></label>`).join("");
+  $("#expensePayer").value = people.some((p) => p.id === selectedPayer) ? selectedPayer : people[0].id;
+  const split = selectedSplit && selectedSplit.length ? selectedSplit.filter((id) => people.some((p) => p.id === id)) : people.map((p) => p.id);
+  const finalSplit = split.length ? split : people.map((p) => p.id);
+  $("#splitPicker").innerHTML = people.map((p) => `<label class="split-person ${finalSplit.includes(p.id) ? "checked" : ""}" style="--person:${esc(p.color)};--person-soft:${esc(p.soft)}"><input type="checkbox" value="${esc(p.id)}" ${finalSplit.includes(p.id) ? "checked" : ""}><span class="avatar" aria-hidden="true" style="background:${esc(p.color)}">${esc(initials(p.name))}</span><span>${esc(p.name)}</span><span class="checkmark" aria-hidden="true">${icon("check")}</span></label>`).join("");
 }
 function updateExpensePreview() {
   const currency = $("#expenseCurrency").value;
-  const amount = parseFloat($("#expenseAmount").value);
-  const rate = currency === "CNY" ? 1 : parseFloat($("#expenseRate").value);
+  const amount = $("#expenseAmount").value.trim();
+  const rate = currency === "CNY" ? 1 : $("#expenseRate").value.trim();
   const split = $$("#splitPicker input:checked").map((x) => x.value);
-  if (!Number.isFinite(amount) || amount <= 0) { $("#splitPreview").textContent = "填上金额，就知道每个人该出多少。"; return; }
-  if (currency !== "CNY" && (!Number.isFinite(rate) || rate <= 0)) { $("#splitPreview").textContent = "请填上这一天的换汇汇率。"; return; }
-  if (!split.length) { $("#splitPreview").innerHTML = `<b>请至少勾一位分摊人。</b>`; return; }
-  const preview = previewExpense({ amount, currency, rate, splitBetween: split });
-  if (!preview) { $("#splitPreview").textContent = "请检查金额与汇率。"; return; }
-  const shareText = split.map((id) => `${getPerson(id).name} ${formatCny(preview.shares[id])}`).join(" · ");
-  $("#splitPreview").innerHTML = `折合人民币 <b>${formatCny(preview.cnyCents)}</b>　${split.length === 1 ? "由一人承担" : "分摊：" + esc(shareText)}`;
+  const v = validateExpenseInput({ amount, currency, rate, splitBetween: split });
+  if (!v.ok) { $("#splitPreview").innerHTML = `<span>${esc(v.error)}</span>`; $("#splitPreview").classList.toggle("preview-invalid", Boolean(amount)); return v; }
+  $("#splitPreview").classList.remove("preview-invalid");
+  const amountCents = v.amountCents, symbol = currencyOf(currency).symbol;
+  const breakdown = split.map((id) => `${getPerson(id).name} ${formatCny(v.shares[id])}`).join(" · ");
+  $("#splitPreview").innerHTML = `${symbol}${esc(amount)}${currency !== "CNY" ? ` × ${esc(String(rate))} = ` : " = "}<b>${formatCny(v.cnyCents)}</b><br><span>${split.length === 1 ? "由一人承担" : esc(breakdown)}</span>`;
+  return v;
 }
-function openExpenseModal(id = null) {
+function openExpenseModal(id = null, trigger = null) {
   editingExpenseId = id;
   const exp = id ? state.trip.expenses.find((e) => e.id === id) : null;
-  const today = new Date(); const todayStr = ymdOf(today);
-  const fallbackDate = todayStr >= state.trip.startDate && todayStr <= state.trip.endDate ? todayStr : state.trip.startDate;
-  $("#expenseModalEyebrow").textContent = exp ? "EDIT AN EXPENSE" : "ADD AN EXPENSE";
+  if (id && !exp) { notify("这笔账目已不存在", "error"); return; }
   $("#expenseModalTitle").textContent = exp ? "修改这笔花费" : "记一笔花费";
+  $("#expenseModalEyebrow").textContent = exp ? "EDIT AN EXPENSE" : "ADD AN EXPENSE";
   $("#deleteExpenseBtn").classList.toggle("hidden", !exp);
+  $("#expenseDate").min = state.trip.startDate; $("#expenseDate").max = state.trip.endDate;
   $("#expenseCurrency").innerHTML = Object.entries(CURRENCY_META).map(([code, m]) => `<option value="${code}">${code} · ${esc(m.name)}</option>`).join("");
   selectedCategory = exp?.category || "餐饮";
   renderExpenseCategories();
   $("#expenseTitle").value = exp?.title || "";
-  $("#expenseDate").value = exp?.date || fallbackDate;
-  if (exp) {
-    $("#expenseAmount").value = exp.amount; $("#expenseCurrency").value = exp.currency; $("#expenseRate").value = exp.rate;
-  } else {
-    $("#expenseAmount").value = ""; $("#expenseCurrency").value = "MYR";
-    $("#expenseRate").value = state.trip.rates?.["MYR"] || 1.69;
-  }
-  fillPeopleControls(exp?.payer || state.trip.participants[0].id, exp?.splitBetween || state.trip.participants.map((p) => p.id));
+  $("#expenseDate").value = exp?.date || state.trip.startDate;
+  // 初始化当前币种的汇率缓存：编辑时用原票汇率，切走再切回不被默认值覆盖。
+  rateCache = {};
+  for (const code of Object.keys(CURRENCY_META)) rateCache[code] = String(state.trip.rates?.[code] || "");
+  if (exp) { rateCache[exp.currency] = String(exp.rate); $("#expenseAmount").value = exp.amount; $("#expenseCurrency").value = exp.currency; $("#expenseRate").value = exp.rate; }
+  else { $("#expenseAmount").value = ""; $("#expenseCurrency").value = "MYR"; $("#expenseRate").value = rateCache.MYR || "1.69"; }
+  fillPeopleControls(exp?.payer || state.trip.participants[0].id, exp?.splitBetween);
   $("#expenseNote").value = exp?.note || "";
   syncRateLock(); updateExpensePreview();
-  $("#expenseDialog").showModal();
-  setTimeout(() => $(exp ? "#expenseAmount" : "#expenseTitle").focus(), 60);
+  openDialog("expenseDialog", trigger);
+  markClean("expenseDialog");
+  setTimeout(() => $(exp ? "#expenseAmount" : "#expenseTitle").focus(), 40);
 }
 function syncRateLock() {
   const isCny = $("#expenseCurrency").value === "CNY";
-  const rate = $("#expenseRate");
-  rate.readOnly = isCny;
-  if (isCny) rate.value = "1";
+  $("#expenseRate").readOnly = isCny;
+  if (isCny) $("#expenseRate").value = "1";
   const code = $("#expenseCurrency").value;
-  $("#rateHint").textContent = isCny ? "人民币记账：金额直接计入总账。" : `参考默认：1 ${code} ≈ ${state.trip.rates?.[code] || ""} 人民币。请按实际入账汇率修改，保存后固定在这笔账里。`;
+  $("#rateHint").textContent = isCny ? "人民币记账：金额直接计入总账。" : `参考默认 1 ${code} ≈ ${state.trip.rates?.[code] || "—"} 人民币（最多4位小数），可按实际换汇修改。`;
 }
 async function submitExpense(e) {
   e.preventDefault();
-  const amount = parseFloat($("#expenseAmount").value);
+  const session = dialogSession.get("expenseDialog");
+  let targetId = editingExpenseId;
+  if (targetId && !state.trip.expenses.some((x) => x.id === targetId)) {
+    const ok = await askConfirm("这笔账目已被对方删除", "原账目刚刚被对方删掉。要把它作为一笔新账重新记入账本吗？", "作为新账记下");
+    if (!ok || !isCurrentDialogSession("expenseDialog", session, targetId)) return;
+    targetId = null; editingExpenseId = null;
+  }
   const currency = $("#expenseCurrency").value;
-  const rate = currency === "CNY" ? 1 : parseFloat($("#expenseRate").value);
-  const title = $("#expenseTitle").value.trim();
-  if (!title) { toast("请填写消费项目", "error"); return; }
-  if (!Number.isFinite(amount) || amount <= 0) { toast("请输入正确的正数金额", "error"); return; }
-  if (!Number.isFinite(rate) || rate <= 0) { toast("请输入正确的汇率", "error"); return; }
+  const rawAmount = $("#expenseAmount").value.trim(), rawRate = currency === "CNY" ? 1 : $("#expenseRate").value.trim();
   const splitBetween = $$("#splitPicker input:checked").map((x) => x.value);
-  if (!splitBetween.length) { toast("请至少选择一位分摊人", "error"); return; }
+  const v = validateExpenseInput({ amount: rawAmount, currency, rate: rawRate, splitBetween });
+  if (!v.ok) { notify(v.error, "error", "expenseDialog"); return; }
   const expense = {
-    id: editingExpenseId || undefined, title, category: selectedCategory, date: $("#expenseDate").value,
-    amount, currency, rate, payer: $("#expensePayer").value, splitBetween, note: $("#expenseNote").value.trim(),
+    title: $("#expenseTitle").value.trim(), category: selectedCategory, date: $("#expenseDate").value,
+    amount: v.amount, currency, rate: v.rate, payer: $("#expensePayer").value, splitBetween, note: $("#expenseNote").value.trim(),
   };
-  const result = await mutate("saveExpense", { expense }, editingExpenseId ? "这笔花费已更新" : "已记入共享账本");
-  if (result) { $("#expenseDialog").close(); editingExpenseId = null; }
+  if (!expense.title || !isValidCalendarDate(expense.date)) { notify("请填写消费项目与有效日期", "error", "expenseDialog"); return; }
+  if (targetId) expense.id = targetId;
+  const result = await mutate("saveExpense", { expense }, targetId ? "这笔花费已更新" : "已记入共享账本", "expenseDialog");
+  if (result && isCurrentDialogSession("expenseDialog", session)) { markClean("expenseDialog"); closeDialog("expenseDialog", { force: true }); restoreFocusSoon(); }
 }
-async function deleteExpenseById(id) {
-  const exp = state.trip.expenses.find((e) => e.id === id); if (!exp) return;
-  const ok = await askConfirm("删除这笔花费？", `“${exp.title}” ${formatMoney(Math.round(exp.amount * 100), exp.currency)} 删除后，总花费、分摊和欠款都会立即重算，无法恢复。`, "确认删除");
+async function deleteExpenseById(id, trigger = null) {
+  const exp = state.trip.expenses.find((e) => e.id === id); if (!exp) { renderLedger(); return; }
+  const ok = await askConfirm("删除这笔花费？", `「${exp.title}」 ${formatMoney(Math.round(exp.amount * 100), exp.currency)} 删除后，总花费和欠款会立即重算，无法恢复。`, "确认删除");
   if (!ok) return;
-  const result = await mutate("deleteExpense", { id }, "这笔花费已删除");
-  if (result && editingExpenseId === id) { $("#expenseDialog").close(); editingExpenseId = null; }
+  const result = await mutate("deleteExpense", { id }, "这笔花费已删除", $("#expenseDialog").open ? "expenseDialog" : null);
+  if (result && editingExpenseId === id && $("#expenseDialog").open) { markClean("expenseDialog"); closeDialog("expenseDialog", { force: true }); }
+  restoreFocusSoon();
 }
 
-/* ------------------------------- people ------------------------------- */
-function openPeopleModal() {
-  $("#peopleInputs").innerHTML = state.trip.participants.map((p) => `<label class="people-input-row" style="--person:${p.color}"><span class="avatar" style="background:${p.color}">${esc(initials(p.name))}</span><input type="text" data-person-id="${esc(p.id)}" maxlength="12" value="${esc(p.name)}" aria-label="名字"><small>共享名单</small></label>`).join("");
-  $("#peopleDialog").showModal();
+/* ---------------- 成员称呼 ---------------- */
+function openPeopleModal(trigger = null) {
+  $("#peopleInputs").innerHTML = state.trip.participants.map((p) => `<label class="people-input-row" style="--person:${esc(p.color)}"><span class="avatar" aria-hidden="true" style="background:${esc(p.color)}">${esc(initials(p.name))}</span><input type="text" data-person-id="${esc(p.id)}" maxlength="12" value="${esc(p.name)}" aria-label="${esc(p.name)}的称呼"><small>共享</small></label>`).join("");
+  openDialog("peopleDialog", trigger);
+  markClean("peopleDialog");
 }
 async function submitPeople(e) {
   e.preventDefault();
-  const participants = state.trip.participants.map((p) => ({ id: p.id, name: $(`[data-person-id="${p.id}"]`, $("#peopleInputs")).value.trim() }));
-  if (participants.some((p) => !p.name)) { toast("名字不能为空", "error"); return; }
-  if (new Set(participants.map((p) => p.name)).size !== participants.length) { toast("两个人的名字不能重复", "error"); return; }
-  const result = await mutate("updateParticipants", { participants }, "共享名单已更新");
-  if (result) $("#peopleDialog").close();
+  const session = dialogSession.get("peopleDialog");
+  const inputs = $$("[data-person-id]", $("#peopleInputs"));
+  const participants = state.trip.participants.map((p) => ({ id: p.id, name: inputs.find((i) => i.dataset.personId === p.id)?.value.trim() || "" }));
+  if (participants.some((p) => !p.name)) { notify("名字不能为空", "error", "peopleDialog"); return; }
+  if (new Set(participants.map((p) => p.name)).size !== participants.length) { notify("两个人的称呼不能重复", "error", "peopleDialog"); return; }
+  const result = await mutate("updateParticipants", { participants }, "称呼已更新", "peopleDialog");
+  if (result && isCurrentDialogSession("peopleDialog", session)) { markClean("peopleDialog"); closeDialog("peopleDialog", { force: true }); restoreFocusSoon(); }
 }
 
-/* -------------------------------- photos -------------------------------- */
-function renderPhotos() {
-  if (!state) return;
+/* ---------------- 相册：增量渲染、视口内懒加载签名、并发上限 4、失败可点重试 ---------------- */
+function photoDayKeyOrder() { return new Map(state.trip.days.map((d, i) => [d.id, i + 1])); }
+function photosGroupData() {
   const photos = (state.trip.photos || []).slice().sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
-  const days = state.trip.days || [];
-  const dayMap = new Map(days.map((d, i) => [d.id, { day: d, index: i + 1 }]));
-  if (!photos.length) {
-    $("#photoContent").innerHTML = `<div class="empty-photos"><div class="empty-icon">${icon("camera")}</div><h3>相册还在等第一帧光</h3><p>选一张旅途里的照片上传，给它选个日子、写下地点和一句备注。之后可以随时补，也可以按地点重新翻看。</p><button type="button" class="btn btn-coral" data-action="add-photo">${icon("plus")}上传第一张照片</button></div>`;
-    return;
-  }
+  const dayMap = new Map(state.trip.days.map((d, i) => [d.id, { day: d, index: i + 1 }]));
   const groupsMap = new Map();
   for (const photo of photos) {
-    let key, label, sub = "", color = "#C36A4C", order = 9999;
+    let key, label, sub = "", color = "#A45134", order = 9999;
     if (photoGroupMode === "location") {
-      key = (photo.location || "").trim() || "未标记地点";
-      label = key; sub = `${photos.filter((p) => ((p.location || "").trim() || "未标记地点") === key).length} 张`;
+      key = (photo.location || "").trim() || "未标记地点"; label = key;
     } else {
       key = photo.dayId || "unassigned";
       const info = dayMap.get(key);
       if (info) { label = `${dateShort(info.day.date)} · ${weekdayOf(info.day.date)} · ${info.day.city}`; color = getTheme(info.day).group; order = info.index; sub = info.day.title; }
-      else { label = "未指定日期"; sub = "等一个旅行中的日子"; order = 9999; color = "#8A8578"; }
+      else { label = "未指定日期"; sub = "以后补充或归入某一天"; order = 9999; color = "#687670"; }
     }
     if (!groupsMap.has(key)) groupsMap.set(key, { key, label, sub, color, order, photos: [] });
     groupsMap.get(key).photos.push(photo);
   }
-  const groups = [...groupsMap.values()].sort((a, b) => photoGroupMode === "day" ? a.order - b.order : b.photos.length - a.photos.length || a.label.localeCompare(b.label, "zh-CN"));
-  $("#photoContent").innerHTML = `
-    <div class="photo-toolbar">
-      <div class="view-toggle" role="group" aria-label="照片归类方式"><button type="button" data-photo-mode="day" class="${photoGroupMode === "day" ? "active" : ""}">按天翻看</button><button type="button" data-photo-mode="location" class="${photoGroupMode === "location" ? "active" : ""}">按地点找寻</button></div>
-      <span class="photo-count">共 ${photos.length} 张 · 都已私密保存</span>
-    </div>
-    <div class="photo-groups">${groups.map((g) => `<section class="photo-group" style="--group-color:${g.color}">
-      <div class="photo-group-head">${photoGroupMode === "day" ? `<span class="group-index">${g.order < 9999 ? String(g.order).padStart(2, "0") : "—"}</span>` : icon("pin")}<h3>${esc(g.label)}</h3><p>${esc(g.sub)}</p></div>
-      <div class="photo-grid">${g.photos.map((photo) => `<button type="button" class="photo-card" data-photo-id="${esc(photo.id)}" aria-label="查看照片：${esc(photo.caption || "旅行照片")}">
-        <span class="photo-image-wrap"><span class="photo-placeholder">${icon("image")}</span><img data-photo-src="${esc(photo.id)}" alt="${esc(photo.caption || "旅行照片")}" loading="lazy" decoding="async"></span>
-        <span class="photo-caption">${photo.caption ? `<b>${esc(photo.caption)}</b>` : `<b>轻轻记一笔，留住这一刻</b>`}<small>${icon("pin")}${esc(photo.location || "未标记地点")}</small></span>
-      </button>`).join("")}</div>
-    </section>`).join("")}</div>`;
-  hydratePhotoImages();
+  const groups = [...groupsMap.values()];
+  for (const g of groups) {
+    if (photoGroupMode === "location") {
+      // 统一去重计数，避免 O(n²) 预扫描偏差。
+      g.sub = `${g.photos.length} 张`;
+    }
+  }
+  groups.sort((a, b) => photoGroupMode === "day" ? a.order - b.order : b.photos.length - a.photos.length || a.label.localeCompare(b.label, "zh-CN"));
+  return { photos, groups };
 }
-async function fetchPhotoUrl(pid, force = false) {
-  if (!force && photoUrls.has(pid)) return photoUrls.get(pid);
-  const data = await api(`/api/media?pid=${encodeURIComponent(pid)}`, { method: "GET" });
-  photoUrls.set(pid, data.url);
-  return data.url;
+
+function renderPhotosIfNeeded(force = false) {
+  const t = state.trip;
+  const days = t.days || [];
+  const { photos, groups } = photosGroupData();
+  const sig = JSON.stringify([photoGroupMode, groups.map((g) => ({ k: g.key, l: g.label, s: g.sub, c: g.color, photos: g.photos.map((p) => [p.id, p.dayId, p.location, p.caption, p.width, p.height]) }))]);
+  if (!force && sig === photoRenderSignature) return; // 只是账本/备注无关变动时，绝不动相册 DOM
+  photoRenderSignature = sig;
+
+  const toolbar = `<div class="photo-toolbar"><div class="view-toggle" role="group" aria-label="照片归类方式"><button type="button" data-photo-mode="day" class="${photoGroupMode === "day" ? "active" : ""}" aria-pressed="${photoGroupMode === "day"}">按天翻看</button><button type="button" data-photo-mode="location" class="${photoGroupMode === "location" ? "active" : ""}" aria-pressed="${photoGroupMode === "location"}">按地点找寻</button></div><span class="photo-count">共 ${photos.length} 张 · 已私密保存</span></div>`;
+  if (!photos.length) {
+    $("#photoContent").innerHTML = toolbar + `<div class="empty-photos"><div class="empty-icon">${icon("camera")}</div><h3>相册还在等第一帧光</h3><p>选一张旅途里的照片上传，给它选个日子（也可以先不选）、写下地点和一句备注。</p><button type="button" class="btn btn-coral" data-action="add-photo">${icon("plus")}上传第一张照片</button></div>`;
+    return;
+  }
+  $("#photoContent").innerHTML = toolbar + `<div class="photo-groups">${groups.map((g) => `<section class="photo-group" style="--group-color:${esc(g.color)}">
+    <div class="photo-group-head">${photoGroupMode === "day" ? `<span class="group-index">${g.order < 9999 ? String(g.order).padStart(2, "0") : "—"}</span>` : icon("pin")}<h3>${esc(g.label)}</h3><p>${esc(g.sub)}</p></div>
+    <div class="photo-grid">${g.photos.map((photo) => {
+      const ratio = photo.width && photo.height ? `${photo.width} / ${photo.height}` : "4 / 3";
+      const dayLabel = photo.dayId && days.find((d) => d.id === photo.dayId) ? dateShort(days.find((d) => d.id === photo.dayId).date) : "";
+      return `<button type="button" class="photo-card" data-photo-id="${esc(photo.id)}" aria-label="查看照片：${esc(photo.caption || "旅行照片")}">
+        <span class="photo-image-wrap" style="aspect-ratio:${ratio}"><span class="photo-placeholder">${icon("image")}</span><img data-photo-src="${esc(photo.id)}" alt="${esc(photo.caption || "旅行照片")}" style="aspect-ratio:${ratio}" loading="lazy" decoding="async"><span class="photo-fail hidden">加载失败 · 点此重试</span></span>
+        <span class="photo-caption">${photo.caption ? `<b>${esc(photo.caption)}</b>` : `<b>给这一刻写句备注</b>`}<small>${icon("pin")}${esc([photo.location || "未标记地点", dayLabel].filter(Boolean).join(" · "))}</small></span>
+      </button>`;
+    }).join("")}</div></section>`).join("")}</div>`;
+  observeAndHydratePhotos();
 }
-async function hydratePhotoImages() {
-  const imgs = $$("#photoContent img[data-photo-src]");
-  await Promise.all(imgs.map(async (img) => {
+
+function observeAndHydratePhotos() {
+  if (mediaObserver) mediaObserver.disconnect();
+  mediaObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting) {
+        mediaObserver.unobserve(entry.target);
+        const img = entry.target;
+        loadPhotoIntoElement(img).catch(() => {});
+      }
+    }
+  }, { rootMargin: "350px 0px" });
+  for (const img of $$("#photoContent img[data-photo-src]")) {
     const pid = img.dataset.photoSrc;
-    try {
-      const url = await fetchPhotoUrl(pid);
-      img.addEventListener("load", () => { img.classList.add("loaded"); img.parentElement.classList.add("loaded"); }, { once: true });
-      img.addEventListener("error", async () => {
-        if (!img.dataset.retried) {
-          img.dataset.retried = "1";
-          try { const fresh = await fetchPhotoUrl(pid, true); img.src = fresh; } catch (_) {}
-        }
-      }, { once: true });
-      img.src = url;
-    } catch (_) { /* 占位图会保留 */ }
-  }));
+    const cached = photoUrls.get(pid);
+    if (cached && Date.now() - cached.fetchedAt < 8 * 60 * 1000) { applyImgSrc(img, cached.url); }
+    else mediaObserver.observe(img);
+  }
 }
+
+let activeMediaRequests = 0;
+const mediaQueue = [];
+function fetchPhotoUrl(pid, force = false) {
+  const cached = photoUrls.get(pid);
+  if (!force && cached && Date.now() - cached.fetchedAt < 8 * 60 * 1000) return Promise.resolve(cached.url);
+  return new Promise((resolve, reject) => {
+    mediaQueue.push({ pid, force, resolve, reject });
+    drainMediaQueue();
+  });
+}
+function drainMediaQueue() {
+  while (activeMediaRequests < 4 && mediaQueue.length) {
+    const job = mediaQueue.shift();
+    activeMediaRequests += 1;
+    api.getMediaUrl(job.pid)
+      .then(({ data }) => { photoUrls.set(job.pid, { url: data.url, fetchedAt: Date.now() }); job.resolve(data.url); })
+      .catch((err) => {
+        if (err.status === 401) { onAuthLost(token); job.reject(err); }
+        else job.reject(err);
+      })
+      .finally(() => { activeMediaRequests -= 1; drainMediaQueue(); });
+  }
+}
+function applyImgSrc(img, url) {
+  const wrap = img.closest(".photo-image-wrap");
+  wrap?.querySelector(".photo-fail")?.classList.add("hidden");
+  img.addEventListener("load", () => { img.classList.add("loaded"); wrap?.classList.add("loaded"); }, { once: true });
+  img.src = url;
+}
+async function loadPhotoIntoElement(img) {
+  const pid = img.dataset.photoSrc;
+  try {
+    const url = await fetchPhotoUrl(pid);
+    if (!document.contains(img) || img.dataset.photoSrc !== pid) return;
+    const tries = photoRetryCount.get(pid) || 0;
+    photoRetryCount.set(pid, 0);
+    applyImgSrc(img, url);
+  } catch (err) {
+    if (err.status === 401) return;
+    const tries = (photoRetryCount.get(pid) || 0) + 1;
+    photoRetryCount.set(pid, tries);
+    if (tries <= 2) { setTimeout(() => { if (document.contains(img)) loadPhotoIntoElement(img); }, tries * 800); return; }
+    showImgFail(img, pid);
+  }
+}
+function showImgFail(img, pid) {
+  const wrap = img.closest(".photo-image-wrap");
+  const fail = wrap?.querySelector(".photo-fail");
+  if (fail) fail.classList.remove("hidden");
+}
+
 function populatePhotoDaySelect(select, selectedId = "") {
   const days = state.trip.days || [];
   select.innerHTML = `<option value="">不指定日期</option>` + days.map((d) => `<option value="${esc(d.id)}">${esc(dateShort(d.date))} ${weekdayOf(d.date)} · ${esc(d.city)}｜${esc(d.title)}</option>`).join("");
-  select.value = selectedId || "";
+  select.value = days.some((d) => d.id === selectedId) ? selectedId : "";
 }
-function openPhotoUpload() {
-  if (!state.trip.days.length) { toast("先在行程里添加一天，再归类照片", "error"); return; }
+
+function openPhotoUpload(trigger = null) {
+  if (uploadBusy) { notify("上一批照片还在上传中，请稍等它传完再开新的", "error"); return; }
+  selectedPhotosForRetry = null;
   clearPhotoPick();
   $("#photoUploadForm").reset();
-  populatePhotoDaySelect($("#photoDay"), state.trip.days[0].id);
-  $("#photoLocation").value = state.trip.days[0].city || "";
+  const days = state.trip.days || [];
+  populatePhotoDaySelect($("#photoDay"), days[0]?.id || "");
+  $("#photoLocation").value = days[0]?.city || "";
   $("#uploadProgress").classList.add("hidden");
   $("#progressBar").style.width = "0%";
   $("#uploadSubmitBtn").disabled = false;
-  $("#photoUploadDialog").showModal();
+  $("#uploadSubmitBtn").textContent = "上传并放进相册";
+  openDialog("photoUploadDialog", trigger);
+  markClean("photoUploadDialog");
 }
+
 function clearPhotoPick() {
   for (const u of pickUrls) URL.revokeObjectURL(u);
   pickUrls = []; selectedFiles = [];
-  const list = $("#photoPickList"); if (list) { list.innerHTML = ""; list.classList.add("hidden"); }
+  renderPickList();
 }
-function pickFiles(fileList) {
-  const files = Array.from(fileList || []).filter((f) => f.type.startsWith("image/"));
-  if (!files.length) { toast("请选择 JPG / PNG / WebP 照片", "error"); return; }
-  clearPhotoPick();
-  selectedFiles = files.slice(0, 20);
+function renderPickList(failedNames = new Set()) {
+  for (const u of pickUrls) URL.revokeObjectURL(u);
+  pickUrls = [];
   const list = $("#photoPickList");
-  list.innerHTML = selectedFiles.map((f, i) => { const url = URL.createObjectURL(f); pickUrls.push(url); return `<div class="photo-pick" title="${esc(f.name)}"><img src="${url}" alt="待上传预览"><span>${i + 1}</span></div>`; }).join("");
+  if (!selectedFiles.length) { list.innerHTML = ""; list.classList.add("hidden"); return; }
+  list.innerHTML = selectedFiles.map((f, i) => {
+    const url = URL.createObjectURL(f); pickUrls.push(url);
+    const bad = failedNames.has(f.name) ? " photo-pick-failed" : "";
+    return `<div class="photo-pick${bad}" title="${esc(f.name)}${bad ? "（上传未成功）" : ""}"><img src="${url}" alt="待上传预览 ${i + 1}"><span>${i + 1}</span><button type="button" class="photo-pick-remove" data-remove-file="${i}" aria-label="移除第 ${i + 1} 张">×</button></div>`;
+  }).join("");
   list.classList.remove("hidden");
 }
-function compressImage(file, maxDim = 1600, quality = 0.8) {
+function pickFiles(fileList) {
+  const all = Array.from(fileList || []);
+  const skipped = [];
+  const supported = all.filter((f) => {
+    const okType = ["image/jpeg", "image/png", "image/webp"].includes(f.type) || /\.(jpe?g|png|webp)$/i.test(f.name);
+    if (!okType) skipped.push(f.name);
+    return okType;
+  });
+  if (!supported.length) { notify("请选择 JPG / PNG / WebP 格式的照片（HEIC 请先在相册导出为 JPG）", "error", "photoUploadDialog"); return; }
+  const combined = [...selectedFiles, ...supported];
+  const tooMany = combined.length > MAX_FILES_PER_BATCH;
+  selectedFiles = combined.slice(0, MAX_FILES_PER_BATCH);
+  renderPickList();
+  markDirty({ target: $("#photoInput") });
+  if (skipped.length) notify(`已忽略 ${skipped.length} 个非 JPG/PNG/WebP 文件${skipped[0] ? "（如 " + skipped[0] + "）" : ""}`, "error", "photoUploadDialog");
+  else if (tooMany) notify(`每批最多上传 ${MAX_FILES_PER_BATCH} 张，多出的部分未加入`, "error", "photoUploadDialog");
+  else notify(`已选好 ${selectedFiles.length} 张`, "success");
+}
+
+/** 压缩为 JPEG：通过 <img> 解码（浏览器默认按 EXIF 方向绘制）后按比例画进 1600px canvas，兼容 Safari/微信 WebView。 */
+async function compressImage(file, maxDim = 1600, quality = 0.8) {
   return new Promise((resolve, reject) => {
-    createImageBitmap(file, { imageOrientation: "from-image" }).then((bitmap) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.decoding = "async";
+    img.onload = () => {
       try {
-        const ratio = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
-        const w = Math.max(1, Math.round(bitmap.width * ratio)), h = Math.max(1, Math.round(bitmap.height * ratio));
+        const sw = img.naturalWidth || img.width, sh = img.naturalHeight || img.height;
+        if (!sw || !sh) throw new Error("图片尺寸无效");
+        const ratio = Math.min(1, maxDim / Math.max(sw, sh));
+        const w = Math.max(1, Math.round(sw * ratio)), h = Math.max(1, Math.round(sh * ratio));
         const canvas = document.createElement("canvas"); canvas.width = w; canvas.height = h;
-        const ctx = canvas.getContext("2d"); ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, w, h); ctx.drawImage(bitmap, 0, 0, w, h);
-        if (bitmap.close) bitmap.close();
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("当前浏览器不支持图片压缩");
+        ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
         canvas.toBlob((blob) => {
-          if (!blob) return reject(new Error("这张照片无法压缩，请换成 JPG / PNG 再试"));
+          URL.revokeObjectURL(url);
+          if (!blob || blob.size < 24) return reject(new Error("照片压缩失败"));
           resolve({ blob, width: w, height: h, bytes: blob.size });
         }, "image/jpeg", quality);
-      } catch (err) { if (bitmap.close) bitmap.close(); reject(err); }
-    }).catch(() => reject(new Error("这张照片无法读取，请换成 JPG / PNG 再试")));
+      } catch (err) { URL.revokeObjectURL(url); reject(err instanceof Error ? err : new Error("照片处理失败")); }
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("当前浏览器无法解码这张照片（HEIC 请先导出为 JPG）")); };
+    img.src = url;
   });
 }
+
 async function submitPhotoUpload(e) {
   e.preventDefault();
-  if (uploadBusy) return;
-  if (!selectedFiles.length) { toast("请先选择至少一张照片", "error"); return; }
-  const dayId = $("#photoDay").value, location = $("#photoLocation").value.trim(), caption = $("#photoCaption").value.trim();
-  if (!dayId) { toast("请选择照片所属的那一天", "error"); return; }
-  uploadBusy = true; $("#uploadSubmitBtn").disabled = true;
+  if (uploadBusy) { notify("照片正在上传中，请稍等", "error", "photoUploadDialog"); return; }
+  // 重试剩余模式：沿用上次填写的元数据，但允许修改日期/备注。
+  if (!selectedFiles.length) { notify("请先选择至少一张照片", "error", "photoUploadDialog"); return; }
+  const batch = selectedFiles.slice(); // 快照本批，绝不因外部数组变化造成负数计数
+  const dayId = $("#photoDay").value;
+  if (dayId && !state.trip.days.some((d) => d.id === dayId)) { notify("所选日期已被删除，请重新选择日期", "error", "photoUploadDialog"); populatePhotoDaySelect($("#photoDay"), ""); return; }
+  const meta = { dayId, location: $("#photoLocation").value.trim(), caption: $("#photoCaption").value.trim() };
+
+  uploadBusy = true;
+  uploadAbort = new AbortController();
+  $("#uploadSubmitBtn").disabled = true;
   const progress = $("#uploadProgress"); progress.classList.remove("hidden");
-  let uploaded = 0, failedMsg = "";
+  const progressBar = $("#progressBar"), progressText = $("#progressText");
+  let uploadedCount = 0;
+  const failed = []; // {file, reason}
+  const completedFiles = [];
+
   try {
-    for (let i = 0; i < selectedFiles.length; i++) {
-      const file = selectedFiles[i];
-      $("#progressText").textContent = `正在处理第 ${i + 1} / ${selectedFiles.length} 张：${file.name}`;
-      $("#progressBar").style.width = `${Math.round((uploaded / selectedFiles.length) * 100)}%`;
+    for (let i = 0; i < batch.length; i += 1) {
+      if (uploadAbort.signal.aborted) { failed.push({ file: batch[i], reason: "已取消剩余上传" }); for (let j = i + 1; j < batch.length; j += 1) failed.push({ file: batch[j], reason: "未上传" }); break; }
+      const file = batch[i];
+      progressText.textContent = `正在处理第 ${i + 1} / ${batch.length} 张：${file.name}`;
+      progressBar.style.width = `${Math.round((uploadedCount / batch.length) * 100)}%`;
       let compressed;
       try { compressed = await compressImage(file); }
-      catch (err) { failedMsg = err.message; break; }
-      $("#progressText").textContent = `正在上传第 ${i + 1} / ${selectedFiles.length} 张，请别关闭…`;
-      try {
-        const query = new URLSearchParams({ baseRev: String(currentRev), dayId, location, caption }).toString();
-        const data = await api("/api/photo-binary?" + query, { method: "POST", rawBody: compressed.blob });
-        applyState(data); uploaded += 1;
-      } catch (err) {
-        if (err.status === 401) { onAuthLost(); return; }
-        failedMsg = err.status === 409 ? "姐姐刚更新了内容，请关掉后重新上传剩下几张" : (err.message || "上传失败");
-        if (err.status === 409) await refreshState({ silent: true });
-        break;
+      catch (err) { failed.push({ file, reason: err.message || "图片压缩失败" }); continue; } // 单张坏图不连累后面的好图
+
+      // 409 自动重试：最多 4 次，拉最新 rev 后用同一压缩结果重试（字节不重压缩）。
+      let attempt = 0, done = false, lastError = null;
+      while (attempt < 4 && !done && !uploadAbort.signal.aborted) {
+        attempt += 1;
+        progressText.textContent = `正在上传第 ${i + 1} / ${batch.length} 张${attempt > 1 ? `（重试 ${attempt - 1}）` : ""}，请别关闭…`;
+        progressBar.style.width = `${Math.round(((uploadedCount + 0.2) / batch.length) * 100)}%`;
+        try {
+          const { data } = await api.uploadPhoto(currentRev, compressed.blob, { ...meta, width: compressed.width, height: compressed.height }, uploadAbort.signal);
+          applyState(data, { silent: true });
+          setSync("synced");
+          uploadedCount += 1; done = true; completedFiles.push(file);
+        } catch (err) {
+          if (err.code === "ABORTED") { lastError = err; break; }
+          if (err.status === 401) { onAuthLost(token); return; }
+          lastError = err;
+          if (err.status === 409) {
+            try { await refreshAfterConflict(); } catch (_) {}
+            await new Promise((r) => setTimeout(r, 450 * attempt));
+            continue;
+          }
+          break; // 非 409 的明确业务/网络错误，该张记失败并继续下一张
+        }
       }
+      if (!done) failed.push({ file, reason: lastError?.code === "ABORTED" ? "已取消" : (lastError?.message || "上传失败") });
     }
-    $("#progressBar").style.width = "100%";
-    if (uploaded === selectedFiles.length) {
-      $("#progressText").textContent = `已收好 ${uploaded} 张照片`;
-      toast(`已把 ${uploaded} 张照片放进共享相册`);
-      setTimeout(() => { if ($("#photoUploadDialog").open) $("#photoUploadDialog").close(); }, 350);
-    } else if (uploaded > 0) {
-      toast(`已上传 ${uploaded} 张，还有 ${selectedFiles.length - uploaded} 张未成功：${failedMsg}`, "error");
-      selectedFiles = selectedFiles.slice(uploaded);
-    } else toast(failedMsg || "上传失败，请重试", "error");
+
+    progressBar.style.width = uploadedCount ? "100%" : "0%";
+    // 保留未完成文件队列供一键重试（不丢选图）。
+    const remainingSet = new Set(failed.map((x) => x.file));
+    selectedFiles = batch.filter((f) => remainingSet.has(f));
+    renderPickList(new Set(failed.map((x) => x.file.name)));
+
+    if (!failed.length) {
+      progressText.textContent = `已收好全部 ${uploadedCount} 张照片`;
+      selectedFiles = [];
+      renderPickList();
+      markClean("photoUploadDialog");
+      // 立即同步关窗：不用无会话绑定的 setTimeout，杜绝误关新上传或重复提交。
+      closeDialog("photoUploadDialog", { force: true });
+      restoreFocusSoon();
+      notify(`已把 ${uploadedCount} 张照片放进共享相册`);
+    } else {
+      progressText.textContent = `已上传 ${uploadedCount} 张，${failed.length} 张待重试`;
+      $("#uploadSubmitBtn").textContent = `重试剩余 ${selectedFiles.length} 张`;
+      const firstReason = failed[0].reason || "未成功";
+      notify(`已上传 ${uploadedCount} 张；剩余 ${failed.length} 张未成功（${firstReason}）。文件已为你保留，可直接点下方「重试剩余」按钮，不用关掉重选。`, "error", "photoUploadDialog");
+    }
   } finally {
-    uploadBusy = false; $("#uploadSubmitBtn").disabled = false;
+    uploadBusy = false;
+    uploadAbort = null;
+    $("#uploadSubmitBtn").disabled = false;
+    syncModalLockClass();
   }
 }
-async function openPhotoView(id) {
+
+async function openPhotoView(id, trigger = null) {
   const photo = state.trip.photos.find((p) => p.id === id); if (!photo) return;
   editingPhotoId = id;
-  $("#photoViewImg").removeAttribute("src");
+  const session = openDialog("photoViewDialog", trigger);
+  const img = $("#photoViewImg"); img.removeAttribute("src"); img.classList.add("loading-placeholder");
   populatePhotoDaySelect($("#photoMetaDay"), photo.dayId || "");
   $("#photoMetaLocation").value = photo.location || ""; $("#photoMetaCaption").value = photo.caption || "";
-  $("#photoViewDialog").showModal();
-  try { $("#photoViewImg").src = await fetchPhotoUrl(id); } catch (_) { toast("这张照片的地址暂时取不到", "error"); }
+  markClean("photoViewDialog");
+  try {
+    const url = await fetchPhotoUrl(id);
+    // 只有仍是「同一弹窗会话 + 同一照片 id」才赋值 src，杜绝 A 的慢图覆盖 B。
+    if (!isCurrentDialogSession("photoViewDialog", session, id)) return;
+    img.src = url; img.classList.remove("loading-placeholder");
+  } catch (err) {
+    if (isCurrentDialogSession("photoViewDialog", session, id)) notify(err.message || "照片加载失败，请稍后再试", "error", "photoViewDialog");
+  }
 }
 async function submitPhotoMeta(e) {
-  e.preventDefault(); if (!editingPhotoId || isMutating) return;
-  const result = await mutate("savePhotoMeta", { id: editingPhotoId, dayId: $("#photoMetaDay").value, location: $("#photoMetaLocation").value.trim(), caption: $("#photoMetaCaption").value.trim() }, "这张照片的备注已更新");
-  if (result) { $("#photoViewDialog").close(); editingPhotoId = null; }
+  e.preventDefault();
+  if (!editingPhotoId) return;
+  const targetId = editingPhotoId, session = dialogSession.get("photoViewDialog");
+  const result = await mutate("savePhotoMeta", { id: targetId, dayId: $("#photoMetaDay").value, location: $("#photoMetaLocation").value.trim(), caption: $("#photoMetaCaption").value.trim() }, "这张照片的备注已更新", "photoViewDialog");
+  if (result && isCurrentDialogSession("photoViewDialog", session, targetId)) { markClean("photoViewDialog"); closeDialog("photoViewDialog", { force: true }); restoreFocusSoon(); }
 }
 async function deleteCurrentPhoto() {
   if (!editingPhotoId || isMutating) return;
-  const photo = state.trip.photos.find((p) => p.id === editingPhotoId); if (!photo) return;
-  const ok = await askConfirm("删除这张照片？", `照片${photo.caption ? "“" + photo.caption + "”" : ""}会从共享相册移除，并一起删除云端文件。删除后无法恢复。`, "确认删除");
-  if (!ok) return;
+  const targetId = editingPhotoId, session = dialogSession.get("photoViewDialog");
+  const photo = state.trip.photos.find((p) => p.id === targetId); if (!photo) { closeDialog("photoViewDialog", { force: true }); return; }
+  const ok = await askConfirm("删除这张照片？", `照片${photo.caption ? `「${photo.caption}」` : ""}会从共享相册移除并删除云端文件，无法恢复。`, "确认删除");
+  if (!ok || !isCurrentDialogSession("photoViewDialog", session, targetId)) return;
   isMutating = true; setSync("syncing");
   try {
-    const data = await api("/api/delete-photo", { method: "POST", body: JSON.stringify({ baseRev: currentRev, id: editingPhotoId }) });
-    photoUrls.delete(editingPhotoId); applyState(data); toast("照片已删除"); $("#photoViewDialog").close(); editingPhotoId = null;
+    const { data } = await api.deletePhoto(currentRev, targetId);
+    photoUrls.delete(targetId); photoRenderSignature = "";
+    applyState(data, { silent: true }); setSync("synced");
+    notify("照片已删除");
+    if (isCurrentDialogSession("photoViewDialog", session, targetId)) { markClean("photoViewDialog"); closeDialog("photoViewDialog", { force: true }); restoreFocusSoon(); }
   } catch (err) {
-    if (err.status === 401) { onAuthLost(); return; }
-    if (err.status === 409) { toast(err.message, "error"); await refreshState({ silent: true }); }
-    else toast(err.message || "删除失败，请重试", "error");
-    setSync("synced");
+    if (err.status === 401) { onAuthLost(token); return; }
+    if (err.status === 409) await refreshAfterConflict();
+    if (err.status !== 409) setSync("error");
+    notify(err.message || "删除失败，请重试", "error", "photoViewDialog");
   } finally { isMutating = false; }
 }
 
-/* ------------------------------- sharing ------------------------------- */
+/* ---------------- 分享 ---------------- */
 function inviteLink() {
-  let path = location.pathname.replace(/index\.html$/, "");
-  if (!path.endsWith("/")) path += "/";
-  return location.origin + path + "#k=" + encodeURIComponent(token);
+  const base = new URL("./", location.href);
+  return base.origin + base.pathname + "#k=" + encodeURIComponent(token);
 }
-function openShare() {
+function openShare(trigger = null) {
   $("#shareLinkInput").value = inviteLink();
-  $("#shareStatus").textContent = "姐姐用手机或电脑打开同一个链接，就能和你看同一份实时内容。";
+  $("#shareLinkInput").type = "password";
+  $("#shareStatus").textContent = "姐姐用手机或电脑打开同一个链接，就能和你看同一份实时内容。建议复制链接发送，不要截图含完整链接的画面。";
   $("#nativeShareBtn").style.display = navigator.share ? "" : "none";
-  $("#shareDialog").showModal();
+  openDialog("shareDialog", trigger);
 }
 async function copyShare() {
-  const input = $("#shareLinkInput"); const text = inviteLink();
-  try { await navigator.clipboard.writeText(text); }
-  catch (_) { input.focus(); input.select(); document.execCommand("copy"); }
-  $("#shareStatus").textContent = "已复制。把它私聊发给姐姐就可以一起编辑了。";
-  $("#copyShareBtn").textContent = "已复制 ✓";
-  setTimeout(() => { $("#copyShareBtn").textContent = "复制链接"; }, 1800);
+  const text = inviteLink(), input = $("#shareLinkInput");
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch (_) {}
+  if (!ok) {
+    try {
+      input.type = "text"; input.focus(); input.select();
+      ok = document.execCommand("copy") === true;
+      input.type = "password";
+    } catch (_) { ok = false; }
+  }
+  if (ok) {
+    notify("已复制。把它私聊发给姐姐就可以一起编辑了。", "success", "shareDialog");
+    $("#copyShareBtn").textContent = "已复制 ✓";
+    setTimeout(() => { $("#copyShareBtn").textContent = "复制链接"; }, 1800);
+  } else {
+    input.type = "text"; input.focus(); input.select();
+    notify("浏览器拦截了自动复制，请长按或按 Ctrl+C 手动复制上方选中的链接", "error", "shareDialog");
+  }
 }
 async function nativeShare() {
-  try { await navigator.share({ title: "南洋十日 · 私人旅行手记", text: "一起看我们的马来西亚行程、账本和相册：", url: inviteLink() }); } catch (_) {}
+  try { await navigator.share({ title: "南洋十日 · 私人旅行手记", text: "一起看我们的马来西亚行程、账本和相册：", url: inviteLink() }); }
+  catch (err) { if (err?.name !== "AbortError") notify("系统分享没有完成，请改用「复制链接」", "error", "shareDialog"); }
 }
 async function rotateLink() {
   if (isMutating) return;
-  const ok = await askConfirm("重新生成私人链接？", "旧链接会立刻失效，姐姐需要打开你发的新链接。你们已经写下的行程、账本和照片都不会丢。", "生成新链接");
+  const session = dialogSession.get("shareDialog");
+  const ok = await askConfirm("重新生成私人链接？", "旧链接会立刻失效，姐姐需要打开你发的新链接。已写下的行程、账本和照片都不会丢。", "生成新链接");
   if (!ok) return;
   isMutating = true; setSync("syncing");
   try {
-    const data = await api("/api/rotate", { method: "POST", body: JSON.stringify({ baseRev: currentRev }) });
-    token = data.token; currentRev = data.rev; localStorage.setItem(TOKEN_KEY, token);
-    $("#shareLinkInput").value = inviteLink();
-    $("#shareStatus").textContent = "旧链接已失效。现在把新链接发给姐姐，她需要用这个新链接重新进入。";
-    toast("新链接已生成，旧链接已失效"); setSync("synced");
-  } catch (err) {
-    if (err.status === 401) { onAuthLost(); return; }
-    if (err.status === 409) { toast(err.message, "error"); await refreshState({ silent: true }); }
-    else toast(err.message || "生成失败，请重试", "error");
+    const { data, reqToken } = await api.rotateToken(currentRev);
+    if (reqToken !== token) return;
+    token = data.token; currentRev = data.rev;
+    clearLocalTokenIfMatches(reqToken);
+    persistToken(token);
+    photoUrls.clear();
+    if (isCurrentDialogSession("shareDialog", session)) { $("#shareLinkInput").value = inviteLink(); $("#shareStatus").textContent = "旧链接已失效。请把新链接私聊发给姐姐。"; }
+    toastAfterClose("新链接已生成，旧链接已失效");
     setSync("synced");
+  } catch (err) {
+    if (err.status === 401) { onAuthLost(token); return; }
+    if (err.status === 409) await refreshAfterConflict();
+    notify(err.message || "生成失败，请重试", "error", "shareDialog");
+    setSync("error");
   } finally { isMutating = false; }
 }
+function toastAfterClose(msg) { notify(msg, "success", "shareDialog"); }
 
-/* ----------------------------- confirm dialog ----------------------------- */
+/* ---------------- 确认弹窗（close 兜底防悬挂） ---------------- */
 function askConfirm(title, text, okText = "确认") {
-  if (confirmResolver) { confirmResolver(false); confirmResolver = null; }
+  if (confirmResolver) { const r = confirmResolver; confirmResolver = null; r(false); }
   $("#confirmTitle").textContent = title; $("#confirmText").textContent = text; $("#confirmOk").textContent = okText;
-  $("#confirmCancel").textContent = "再想想";
-  $("#confirmDialog").showModal();
+  const d = $("#confirmDialog");
+  if (!d.open) d.showModal();
   return new Promise((resolve) => { confirmResolver = resolve; });
 }
 function resolveConfirm(value) {
-  if ($("#confirmDialog").open) $("#confirmDialog").close();
+  const d = $("#confirmDialog");
+  if (d.open) d.close();
   if (confirmResolver) { const r = confirmResolver; confirmResolver = null; r(value); }
 }
 
-/* ------------------------------ events / tabs ------------------------------ */
+/* ---------------- 导航与事件绑定 ---------------- */
 function setActiveTabFromHash() {
   const raw = (location.hash || "#itinerary").replace(/^#\/?/, "");
   const tab = ["itinerary", "ledger", "photos"].includes(raw) ? raw : "itinerary";
-  activeTab = tab;
   for (const view of $$(".view")) view.classList.toggle("hidden", view.id !== "view-" + tab);
-  for (const link of $$(".tab-link")) link.classList.toggle("active", link.dataset.tab === tab);
+  for (const link of $$(".tab-link")) {
+    const active = link.dataset.tab === tab;
+    link.classList.toggle("active", active);
+    if (active) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current");
+  }
 }
-function closeAllDialogs() { for (const d of $$("dialog[open]")) d.close(); }
 function bindEvents() {
   window.addEventListener("hashchange", () => {
-    const h = location.hash || "";
-    if (/^#(?:k|invite)=/.test(h)) { boot(); return; }
+    if (/^#(?:k|invite)=/.test(location.hash)) { boot({ force: true }); return; }
     setActiveTabFromHash();
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    window.scrollTo({ top: 0, behavior: prefersMotionSafeBehavior() });
+  });
+  // 多标签页 token 变化：仅当确实变了才重启会话，绝不把新 token 抹掉。
+  window.addEventListener("storage", (e) => {
+    if (e.key !== TOKEN_KEY) return;
+    if (e.newValue && e.newValue !== token) { persistToken(e.newValue); boot({ force: true }); }
   });
   document.addEventListener("visibilitychange", () => { if (!document.hidden && state) { clearTimeout(syncTimer); poll(); } });
-  window.addEventListener("online", () => { if (state) { setSync("synced"); poll(); } });
+  window.addEventListener("online", () => { if (state) { clearTimeout(syncTimer); poll(); } });
   window.addEventListener("offline", () => setSync("offline"));
-  document.addEventListener("click", (e) => {
-    const closeBtn = e.target.closest("[data-close]");
-    if (closeBtn) { const d = document.getElementById(closeBtn.dataset.close); if (d) d.close(); }
-    if (e.target.matches("dialog.modal") && !e.target.id.includes("confirm")) e.target.close();
+
+  // 弹窗取消（Esc）：脏检查与上传中拦截。
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      const open = $$("dialog[open]").pop();
+      if (open?.id === "confirmDialog") { e.preventDefault(); resolveConfirm(false); return; }
+      if (open) {
+        e.preventDefault();
+        if (open.id === "photoUploadDialog" && uploadBusy) { notify("照片正在上传，请等这批传完再关闭", "error", "photoUploadDialog"); return; }
+        closeDialog(open.id);
+      }
+    }
   });
-  $("#shareTop").addEventListener("click", openShare);
+  // Backdrop：必须 pointerdown 和 pointerup 都落在 dialog 空白背景上，避免拖选文字误关。
+  const bgDown = new WeakMap();
+  document.addEventListener("pointerdown", (e) => {
+    const d = e.target.closest?.("dialog.modal");
+    if (d) bgDown.set(d, e.target === d);
+  });
+  document.addEventListener("click", (e) => {
+    const d = e.target.closest?.("dialog.modal");
+    if (d && e.target === d && bgDown.get(d) === true) {
+      bgDown.set(d, false);
+      if (d.id === "confirmDialog") { resolveConfirm(false); return; }
+      if (d.id === "photoUploadDialog" && uploadBusy) return;
+      closeDialog(d.id);
+      return;
+    }
+    const closeBtn = e.target.closest("[data-close]");
+    if (closeBtn) {
+      const id = closeBtn.dataset.close;
+      if (id === "photoUploadDialog" && uploadBusy) { notify("照片正在上传，请等这批传完再关闭", "error", "photoUploadDialog"); return; }
+      closeDialog(id);
+    }
+  });
+  for (const dlg of $$("dialog.modal")) {
+    dlg.addEventListener("input", markDirty);
+    dlg.addEventListener("change", markDirty);
+    dlg.addEventListener("close", () => {
+      syncModalLockClass();
+      if (dlg.id === "dayDialog") { editingDayId = null; markClean("dayDialog"); }
+      if (dlg.id === "expenseDialog") { editingExpenseId = null; markClean("expenseDialog"); }
+      if (dlg.id === "peopleDialog") markClean("peopleDialog");
+      if (dlg.id === "photoUploadDialog" && !uploadBusy) { clearPhotoPick(); $("#uploadSubmitBtn").textContent = "上传并放进相册"; }
+      if (dlg.id === "photoViewDialog") { editingPhotoId = null; $("#photoViewImg").removeAttribute("src"); markClean("photoViewDialog"); }
+    });
+  }
+
+  // 弹窗内表单提交时拦截浏览器原生英文提示（expenseForm 已 novalidate，其余也统一给中文提示）。
+  $("#dayForm").addEventListener("submit", submitDay);
+  $("#expenseForm").addEventListener("submit", submitExpense);
+  $("#peopleForm").addEventListener("submit", submitPeople);
+
+  $("#shareTop").addEventListener("click", (e) => openShare(e.currentTarget));
   $("#copyShareBtn").addEventListener("click", copyShare);
   $("#nativeShareBtn").addEventListener("click", nativeShare);
   $("#rotateBtn").addEventListener("click", rotateLink);
+  $("#toggleShareVis").addEventListener("click", () => { const i = $("#shareLinkInput"); i.type = i.type === "password" ? "text" : "password"; });
 
-  // itinerary
-  $("#addDayBtn").addEventListener("click", () => openDayModal());
+  $("#addDayBtn").addEventListener("click", (e) => openDayModal(null, e.currentTarget));
   $("#dayFilters").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-city]"); if (!btn) return;
     cityFilter = btn.dataset.city; renderDays();
   });
-  $("#daysList").addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-edit-day]"); if (btn) openDayModal(btn.dataset.editDay);
-  });
-  $("#dayForm").addEventListener("submit", submitDay);
+  $("#daysList").addEventListener("click", (e) => { const btn = e.target.closest("[data-edit-day]"); if (btn) openDayModal(btn.dataset.editDay, btn); });
   $("#deleteDayBtn").addEventListener("click", deleteCurrentDay);
-  $("#dayDialog").addEventListener("close", () => { editingDayId = null; });
 
-  // ledger
-  $("#addExpenseBtn").addEventListener("click", () => openExpenseModal());
+  $("#addExpenseBtn").addEventListener("click", (e) => openExpenseModal(null, e.currentTarget));
   $("#ledgerContent").addEventListener("click", (e) => {
-    if (e.target.closest('[data-action="add-expense"]')) { openExpenseModal(); return; }
-    const edit = e.target.closest("[data-edit-expense]"); if (edit) { openExpenseModal(edit.dataset.editExpense); return; }
-    const del = e.target.closest("[data-delete-expense]"); if (del) deleteExpenseById(del.dataset.deleteExpense);
+    if (e.target.closest('[data-action="add-expense"]')) { openExpenseModal(null, e.target.closest("button")); return; }
+    const edit = e.target.closest("[data-edit-expense]"); if (edit) { openExpenseModal(edit.dataset.editExpense, edit); return; }
+    const del = e.target.closest("[data-delete-expense]"); if (del) deleteExpenseById(del.dataset.deleteExpense, del);
   });
+  // 筛选只更新列表子节点，不重绘 <select> 本身（保留键盘焦点）。
   $("#ledgerContent").addEventListener("change", (e) => {
-    if (e.target.id === "catFilter") { ledgerFilters.category = e.target.value; renderLedger(); }
-    if (e.target.id === "payerFilter") { ledgerFilters.payer = e.target.value; renderLedger(); }
+    if (e.target.id === "catFilter") { ledgerFilters.category = e.target.value; renderExpenseListOnly(); }
+    if (e.target.id === "payerFilter") { ledgerFilters.payer = e.target.value; renderExpenseListOnly(); }
   });
   $("#categoryPicker").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-cat]"); if (!btn) return;
     selectedCategory = btn.dataset.cat; renderExpenseCategories();
+    markDirty({ target: btn });
   });
   $("#splitPicker").addEventListener("change", (e) => {
     const label = e.target.closest(".split-person"); if (label) label.classList.toggle("checked", e.target.checked);
     updateExpensePreview();
   });
   $("#expenseCurrency").addEventListener("change", () => {
+    const prevRate = $("#expenseRate").value;
+    const prevCode = rateCache.__lastCode || "MYR";
+    rateCache[prevCode] = prevRate;
     const code = $("#expenseCurrency").value;
-    $("#expenseRate").value = code === "CNY" ? "1" : (state.trip.rates?.[code] || "");
+    rateCache.__lastCode = code;
+    if (code !== prevCode) $("#expenseRate").value = code === "CNY" ? "1" : (rateCache[code] || String(state.trip.rates?.[code] || ""));
+    rateCache[code] = $("#expenseRate").value;
     syncRateLock(); updateExpensePreview();
   });
-  ["#expenseAmount", "#expenseRate"].forEach((sel) => $(sel).addEventListener("input", updateExpensePreview));
-  $("#expenseForm").addEventListener("submit", submitExpense);
-  $("#deleteExpenseBtn").addEventListener("click", () => { if (editingExpenseId) deleteExpenseById(editingExpenseId); });
-  $("#expenseDialog").addEventListener("close", () => { editingExpenseId = null; });
+  $("#expenseRate").addEventListener("input", () => { rateCache[$("#expenseCurrency").value] = $("#expenseRate").value; });
+  $("#expenseAmount").addEventListener("input", updateExpensePreview);
+  $("#expenseRate").addEventListener("input", updateExpensePreview);
+  $("#deleteExpenseBtn").addEventListener("click", () => { if (editingExpenseId) deleteExpenseById(editingExpenseId, $("#deleteExpenseBtn")); });
 
-  // 账本成员：点击首页的第二个 meta-item（我和姐姐）改名
-  document.querySelectorAll(".hero-meta .meta-item")[1].addEventListener("click", openPeopleModal);
-  document.querySelectorAll(".hero-meta .meta-item")[1].style.cursor = "pointer";
-  $("#peopleForm").addEventListener("submit", submitPeople);
-  $("#peopleDialog").addEventListener("close", () => {});
+  $("#peopleEntryBtn").addEventListener("click", (e) => openPeopleModal(e.currentTarget));
 
-  // photos
-  $("#addPhotoBtn").addEventListener("click", openPhotoUpload);
+  $("#addPhotoBtn").addEventListener("click", (e) => openPhotoUpload(e.currentTarget));
   $("#photoContent").addEventListener("click", (e) => {
-    if (e.target.closest('[data-action="add-photo"]')) { openPhotoUpload(); return; }
-    const mode = e.target.closest("[data-photo-mode]"); if (mode) { photoGroupMode = mode.dataset.photoMode; renderPhotos(); return; }
-    const card = e.target.closest("[data-photo-id]"); if (card) openPhotoView(card.dataset.photoId);
+    const fail = e.target.closest(".photo-fail");
+    if (fail) {
+      e.preventDefault();
+      const wrap = fail.closest(".photo-image-wrap"), img = wrap?.querySelector("img[data-photo-src]");
+      if (img) { photoUrls.delete(img.dataset.photoSrc); photoRetryCount.set(img.dataset.photoSrc, 0); fail.classList.add("hidden"); loadPhotoIntoElement(img); }
+      return;
+    }
+    if (e.target.closest('[data-action="add-photo"]')) { openPhotoUpload(e.target.closest("button")); return; }
+    const mode = e.target.closest("[data-photo-mode]"); if (mode) { photoGroupMode = mode.dataset.photoMode; renderPhotosIfNeeded(true); return; }
+    const card = e.target.closest("[data-photo-id]"); if (card) openPhotoView(card.dataset.photoId, card);
   });
-  $("#photoDrop").addEventListener("click", () => $("#photoInput").click());
-  $("#photoInput").addEventListener("change", (e) => { pickFiles(e.target.files); e.target.value = ""; });
-  $("#photoDrop").addEventListener("dragover", (e) => { e.preventDefault(); $("#photoDrop").style.borderColor = "var(--teal)"; });
-  $("#photoDrop").addEventListener("dragleave", () => { $("#photoDrop").style.borderColor = ""; });
-  $("#photoDrop").addEventListener("drop", (e) => { e.preventDefault(); $("#photoDrop").style.borderColor = ""; pickFiles(e.dataTransfer.files); });
-  $("#photoDay").addEventListener("change", () => { const d = state.trip.days.find((x) => x.id === $("#photoDay").value); if (d) $("#photoLocation").value = d.city || ""; });
+  $("#photoDrop").addEventListener("click", () => { if (!uploadBusy) $("#photoInput").click(); });
+  $("#photoInput").addEventListener("change", (e) => { if (!uploadBusy) pickFiles(e.target.files); e.target.value = ""; });
+  $("#photoDrop").addEventListener("dragover", (e) => { e.preventDefault(); $("#photoDrop").classList.add("drop-active"); });
+  $("#photoDrop").addEventListener("dragleave", () => $("#photoDrop").classList.remove("drop-active"));
+  $("#photoDrop").addEventListener("drop", (e) => { e.preventDefault(); $("#photoDrop").classList.remove("drop-active"); if (!uploadBusy) pickFiles(e.dataTransfer.files); });
+  $("#photoPickList").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-remove-file]"); if (!btn || uploadBusy) return;
+    selectedFiles.splice(Number(btn.dataset.removeFile), 1);
+    renderPickList();
+  });
+  $("#photoDay").addEventListener("change", () => {
+    const d = state.trip.days.find((x) => x.id === $("#photoDay").value);
+    if (d) $("#photoLocation").value = d.city || "";
+  });
   $("#photoUploadForm").addEventListener("submit", submitPhotoUpload);
-  $("#photoUploadDialog").addEventListener("close", () => { if (!uploadBusy) clearPhotoPick(); });
   $("#photoMetaForm").addEventListener("submit", submitPhotoMeta);
   $("#deletePhotoBtn").addEventListener("click", deleteCurrentPhoto);
-  $("#photoViewDialog").addEventListener("close", () => { editingPhotoId = null; const img = $("#photoViewImg"); img.removeAttribute("src"); });
 
-  // confirm
   $("#confirmOk").addEventListener("click", () => resolveConfirm(true));
   $("#confirmCancel").addEventListener("click", () => resolveConfirm(false));
   $("#confirmDialog").addEventListener("cancel", (e) => { e.preventDefault(); resolveConfirm(false); });
-  $("#confirmDialog").addEventListener("click", (e) => { if (e.target === $("#confirmDialog")) resolveConfirm(false); });
+  $("#confirmDialog").addEventListener("close", () => {
+    if (confirmResolver) { const r = confirmResolver; confirmResolver = null; r(false); }
+  });
+
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", () => {
+      const openForm = $("dialog[open] .modal-form");
+      if (openForm) openForm.style.maxHeight = `${Math.max(260, window.visualViewport.height - 16)}px`;
+    });
+  }
 }
 
-/* --------------------------------- start --------------------------------- */
+/* ---------------- start ---------------- */
 bindEvents();
 boot();
