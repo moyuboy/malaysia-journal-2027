@@ -67,7 +67,7 @@
 
   <div id="shell" class="shell hidden">
     <header class="topbar">
-      <a class="brand" href="#itinerary" aria-label="返回行程">
+      <a class="brand" href="#itinerary">
         <span class="brand-mark"><svg><use href="#i-sparkle"/></svg></span>
         <span class="brand-text"><strong>南洋十日</strong><small>OUR PRIVATE JOURNAL</small></span>
       </a>
@@ -93,7 +93,7 @@
             <div class="route-line" id="routeLine" aria-label="旅行路线"></div>
             <div class="hero-meta">
               <div class="meta-item"><svg><use href="#i-calendar"/></svg><span><b id="dateRange"></b><small id="tripLength"></small></span></div>
-              <button type="button" class="meta-item meta-item-button" id="peopleEntryBtn" title="点击修改你们两个人的称呼" aria-label="修改称呼，当前：我和姐姐">
+              <button type="button" class="meta-item meta-item-button" id="peopleEntryBtn" title="点击修改你们两个人的称呼">
                 <svg><use href="#i-people"/></svg>
                 <span><b id="peopleMetaLabel">我和姐姐</b><small>点击改称呼 · <svg class="tiny-pen"><use href="#i-edit"/></svg></small></span>
               </button>
@@ -174,7 +174,7 @@
           <div class="section-heading light-heading">
             <div>
               <div class="eyebrow">TRAVEL LEDGER</div>
-              <h2>一路花了多少，<br class="break-mobile">谁又替谁垫了付</h2>
+              <h2>一路的花费，<br class="break-mobile">两个人一起算</h2>
               <p id="ledgerSubtitle">每一笔都算进总账。外币按记账时填写的汇率折成人民币，两人的账自动算清。</p>
             </div>
             <button type="button" class="btn btn-coral" id="addExpenseBtn"><svg><use href="#i-plus"/></svg><span>记一笔花费</span></button>
@@ -202,6 +202,8 @@
       <span>OUR PRIVATE JOURNAL · MALAYSIA 2027</span>
       <span>仅同行可见 <span class="footer-dot">·</span> 一起写，一起记</span>
     </footer>
+
+    <button type="button" class="fab-add" id="fabAdd" aria-label="记一笔或添加" title="快速添加"><svg><use href="#i-plus"/></svg><span id="fabLabel">快速添加</span></button>
 
     <nav class="tabs-mobile" aria-label="移动端主导航">
       <a href="#itinerary" class="tab-link" data-tab="itinerary"><svg><use href="#i-route"/></svg><span>行程</span></a>
@@ -261,11 +263,11 @@
           <label class="field"><span>日期</span><input type="date" id="expenseDate" required></label>
           <label class="field"><span>付款人</span><select id="expensePayer" required></select></label>
         </div>
-        <div class="form-grid three">
-          <label class="field"><span>金额</span><input type="number" id="expenseAmount" min="0.01" step="0.01" inputmode="decimal" placeholder="0.00" required></label>
+        <div class="form-grid two expense-money-row">
+          <label class="field"><span>金额</span><input type="text" id="expenseAmount" inputmode="decimal" placeholder="0.00" required></label>
           <label class="field"><span>币种</span><select id="expenseCurrency"></select></label>
-          <label class="field"><span>1 外币 = ? 人民币</span><input type="number" id="expenseRate" min="0.0001" step="0.0001" inputmode="decimal" required></label>
         </div>
+        <label class="field rate-field"><span>折合汇率 <small>1 单位外币折合多少人民币</small></span><input type="text" id="expenseRate" inputmode="decimal" placeholder="1.69" required></label>
         <p class="rate-hint" id="rateHint"></p>
         <div class="field"><span id="splitLabel">谁一起分摊？ <small>只勾参与这笔消费的人</small></span><div id="splitPicker" class="split-picker" role="group" aria-labelledby="splitLabel"></div></div>
         <label class="field"><span>备注 <small>选填</small></span><input type="text" id="expenseNote" maxlength="300" placeholder="例如：两个人的早餐、已经按实际汇率换算"></label>
@@ -309,7 +311,7 @@
       <div class="modal-body">
         <div class="share-art"><svg><use href="#i-sparkle"/></svg><span>一把只交给你和姐姐的钥匙</span></div>
         <p class="share-explain">这是一条<b>私人邀请链接</b>。打开它就能查看并编辑同一份行程、账本和照片，不需要注册。链接里带着进门钥匙，请只转给姐姐，不要发到群里或公开平台。</p>
-        <div class="share-link-box"><input type="password" id="shareLinkInput" readonly autocomplete="off" aria-label="私人邀请链接（默认隐藏防截图泄露）"><button type="button" class="icon-btn" id="toggleShareVis" aria-label="显示或隐藏链接">👁</button><button type="button" class="btn btn-ink btn-small" id="copyShareBtn">复制链接</button></div>
+        <div class="share-link-box"><input type="password" id="shareLinkInput" readonly autocomplete="off" aria-label="私人邀请链接（默认隐藏防截图泄露）"><button type="button" class="btn btn-line btn-small" id="toggleShareVis">显示</button><button type="button" class="btn btn-ink btn-small" id="copyShareBtn">复制链接</button></div>
         <p class="modal-alert hidden" id="shareAlert" role="alert"></p>
         <div class="share-actions"><button type="button" class="btn btn-line" id="nativeShareBtn"><svg><use href="#i-share"/></svg>用系统分享</button><button type="button" class="btn btn-text" id="rotateBtn">重新生成链接</button></div>
         <p class="small-note" id="shareStatus">姐姐用手机或电脑打开同一个链接，就能和你看同一份实时内容。</p>

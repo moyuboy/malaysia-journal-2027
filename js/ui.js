@@ -8,7 +8,7 @@ export const WEEKDAYS = Object.freeze(["周日", "周一", "周二", "周三", "
 export const ROUTE = Object.freeze(["上海", "槟城", "兰卡威", "吉隆坡", "上海"]);
 export const CITY_THEMES = Object.freeze({
   "槟城": { color: "#9B452B", soft: "#F8EBE4", group: "#A45134" },
-  "兰卡威": { color: "#146E6C", soft: "#E1F1ED", group: "#1F857F" },
+  "兰卡威": { color: "#115E5D", soft: "#E1F1ED", group: "#1B7B75" },
   "吉隆坡": { color: "#7D5718", soft: "#F9F0DA", group: "#91651E" },
   "上海": { color: "#355E70", soft: "#E7F0F4", group: "#3D6B7E" },
 });

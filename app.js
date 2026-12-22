@@ -57,8 +57,10 @@ let confirmResolver = null;
 let lockBodyScrollY = null;
 
 /* ---------------- 基础工具 ---------------- */
+const PERSON_TEXT_COLORS = { me: "#A84324", sister: "#0E5E5B", companion: "#7C5414" };
 function getPerson(id) {
-  return (state?.trip?.participants || []).find((p) => p.id === id) || { id, name: "成员", color: "#647772", soft: "#EDF1EE" };
+  const p = (state?.trip?.participants || []).find((x) => x.id === id) || { id, name: "成员", color: "#647772", soft: "#EDF1EE" };
+  return { ...p, textColor: PERSON_TEXT_COLORS[id] || "#35524D" };
 }
 function getCategory(name) {
   return CATEGORIES.find((c) => c.name === name) || { name: name || "其他", glyph: "记", color: "#515B50", soft: "#EEF0EB" };
@@ -107,22 +109,26 @@ function setSync(mode, customText = "") {
 }
 
 function lockBody() {
-  if (lockBodyScrollY !== null) return;
-  lockBodyScrollY = window.scrollY;
-  document.body.classList.add("modal-open");
-  document.body.style.top = `-${lockBodyScrollY}px`;
+  $("#shell")?.setAttribute("inert", "");
+  if (lockBodyScrollY === null) {
+    lockBodyScrollY = window.scrollY;
+    document.body.classList.add("modal-open");
+    document.body.style.top = `-${lockBodyScrollY}px`;
+  }
 }
 function unlockBody() {
-  if (lockBodyScrollY === null) return;
-  const y = lockBodyScrollY;
-  lockBodyScrollY = null;
-  document.body.classList.remove("modal-open");
-  document.body.style.top = "";
-  window.scrollTo({ top: y, left: 0, behavior: "instant" });
+  $("#shell")?.removeAttribute("inert");
+  if (lockBodyScrollY !== null) {
+    const y = lockBodyScrollY;
+    lockBodyScrollY = null;
+    document.body.classList.remove("modal-open");
+    document.body.style.top = "";
+    window.scrollTo({ top: y, left: 0, behavior: "instant" });
+  }
 }
 function syncModalLockClass() {
-  const openNonConfirm = $$("dialog[open]").some((d) => d.id !== "confirmDialog");
-  if (openNonConfirm) lockBody(); else unlockBody();
+  const anyOpen = $$("dialog[open]").length > 0;
+  if (anyOpen) lockBody(); else unlockBody();
 }
 
 /* ---------------- 弹窗会话生命周期 ---------------- */
@@ -167,7 +173,9 @@ function restoreFocusSoon() {
   setTimeout(() => {
     if ($$("dialog[open]").length) return;
     if (lastTrigger && document.contains(lastTrigger)) { lastTrigger.focus({ preventScroll: true }); return; }
-    const fallback = $(".section-heading h2") || $("#main");
+    // 若保存后原触发按钮已被列表重绘替换，优先聚焦同类的第一个可见编辑入口。
+    const visibleEdit = $$(".day-edit, .mobile-edit, .expense-row[data-edit-expense]").find((el) => el.offsetParent !== null);
+    const fallback = visibleEdit || $(".section-heading h2") || $("#main");
     fallback.setAttribute("tabindex", "-1");
     fallback.focus({ preventScroll: true });
   }, 30);
@@ -408,7 +416,7 @@ function renderTripMeta() {
   $("#tripIntro").textContent = t.intro;
   const label = getPeopleLabel();
   $("#peopleMetaLabel").textContent = label;
-  $("#peopleEntryBtn").setAttribute("aria-label", `修改称呼，当前：${label}`);
+  // FAB 的 aria-label 必须与可见文本一致（满足 label-content-name-mismatch）。
   $("#ledgerSubtitle").textContent = `每一笔都算进总账。外币按记账时填写的汇率折成人民币，${label}的账自动算清。`;
 
   const days = t.days || [];
@@ -435,6 +443,8 @@ function renderDays() {
   const days = state.trip.days || [];
   const cities = [...new Set(days.map((d) => d.city))];
   if (cityFilter !== "全部" && !cities.includes(cityFilter)) cityFilter = "全部";
+  const heading = $("#itineraryHeading");
+  if (heading) heading.textContent = days.length === 10 ? "十天的南洋，一天一天打开" : `${days.length} 天的南洋，一天一天打开`;
   $("#dayFilters").innerHTML = [`<button type="button" class="filter-chip ${cityFilter === "全部" ? "active" : ""}" data-city="全部" aria-pressed="${cityFilter === "全部"}">全部行程 <span class="count">${days.length}</span></button>`]
     .concat(cities.map((c) => `<button type="button" class="filter-chip ${cityFilter === c ? "active" : ""}" data-city="${esc(c)}" aria-pressed="${cityFilter === c}">${esc(c)} <span class="count">${days.filter((d) => d.city === c).length}</span></button>`)).join("");
   const filtered = days.filter((d) => cityFilter === "全部" || d.city === cityFilter);
@@ -447,13 +457,15 @@ function renderDays() {
     const d = parseYmd(day.date);
     const index = days.findIndex((x) => x.id === day.id) + 1;
     const schedule = (day.schedule || []).map((item) => `<li><time>${esc(item.time || "")}</time><span class="dot-col" aria-hidden="true"></span><span class="sched-text">${esc(item.text)}</span></li>`).join("");
+    const lunarText = LUNAR[day.date] || "";
     return `<article class="day-card" id="day-${esc(day.id)}" style="--city:${theme.color};--city-soft:${theme.soft}">
       <div class="day-rail">
-        <span class="day-index">DAY ${String(index).padStart(2, "0")}</span>
-        <span class="day-num">${String(d.getDate()).padStart(2, "0")}</span>
-        <span class="day-month">${d.getMonth() + 1}月 · ${d.getFullYear()}</span>
-        <span class="day-week">${weekdayOf(day.date)}</span>
-        ${LUNAR[day.date] ? `<span class="lunar-tag">${esc(LUNAR[day.date])}</span>` : ""}
+        <div class="rail-day-badge"><span class="day-index">DAY ${String(index).padStart(2, "0")}</span><span class="day-num">${String(d.getDate()).padStart(2, "0")}</span></div>
+        <div class="rail-date-meta">
+          <span class="day-month">${d.getMonth() + 1}月 ${d.getFullYear()}</span>
+          <span class="day-week">${weekdayOf(day.date)}</span>
+          ${lunarText ? `<span class="lunar-tag">${esc(lunarText)}</span>` : ""}
+        </div>
       </div>
       <div class="day-main">
         <div class="day-topline">
@@ -588,7 +600,7 @@ function renderLedger() {
       <div><div class="eyebrow">TOTAL SPENT · 总花费</div><div class="total-amount">${bigMoney(ledger.totalCnyCents)}</div><p class="total-meta">共 ${expenses.length} 笔花费 · 折算为人民币</p>${currencyChips ? `<div class="currency-chips">${currencyChips}</div>` : ""}</div>
       <div class="total-side">${side}</div>
     </div>
-    <div class="section-mini-title">两个人的账 <small>已垫付 − 应承担 = 应收 / 应付</small></div>
+    <div class="section-mini-title">两个人的账 <small>点上方「记一笔」可随时记账</small></div>
     <div class="people-grid">${peopleHtml}</div>
     <div class="settle-panel">
       <div class="panel"><h3>这样结清最简单</h3><p class="panel-sub">只显示最少的转账步骤。谁「付给」谁，直接照这个转。</p>${settleHtml}</div>
@@ -627,15 +639,15 @@ function expenseRow(e) {
   const split = [...new Set((e.splitBetween || []).filter((id) => validIds.has(id)))];
   const effSplit = split.length ? split : allIds;
   const isEven = effSplit.length === allIds.length && allIds.every((id) => effSplit.includes(id));
-  const splitText = isEven ? "两人均摊" : `${effSplit.map((id) => getPerson(id).name).join("、")}分摊`;
+  const splitText = isEven ? "两人均摊" : effSplit.length === 1 ? `仅${effSplit.map((id) => getPerson(id).name).join("")}` : `${effSplit.map((id) => getPerson(id).name).join("、")}分摊`;
   const originalCents = Math.round(Number(e.amount) * 100);
   const sub = e.currency === "CNY" ? "人民币" : `≈ ${formatCny(e.cnyCents)}`;
-  return `<div class="expense-row" data-expense-id="${esc(e.id)}" style="--cat:${c.color};--cat-soft:${c.soft};--payer:${esc(p.color)};--payer-soft:${esc(p.soft)}">
+  return `<div class="expense-row" role="button" tabindex="0" data-edit-expense="${esc(e.id)}" style="--cat:${c.color};--cat-soft:${c.soft};--payer:${p.textColor || "#3B554F"};--payer-soft:${esc(p.soft)}">
     <div class="cat-icon">${esc(c.glyph)}</div>
     <div class="expense-main"><div class="expense-title">${esc(e.title)}</div>${e.note ? `<div class="expense-note">${esc(e.note)}</div>` : ""}</div>
-    <div class="expense-meta"><span>${esc(dateShort(e.date, { withYear: true }))}</span><span class="payer-chip">${esc(p.name)}付</span><span>${esc(splitText)}</span></div>
+    <div class="expense-meta"><span>${esc(dateShort(e.date))}</span><span class="payer-chip">${esc(p.name)}付</span><span>${esc(splitText)}</span></div>
     <div class="expense-amount"><b>${esc(formatMoney(originalCents, e.currency))}</b><small>${esc(sub)}</small></div>
-    <div class="expense-actions"><button type="button" class="icon-btn" data-edit-expense="${esc(e.id)}" aria-label="编辑这笔花费">${icon("edit")}</button><button type="button" class="icon-btn" data-delete-expense="${esc(e.id)}" aria-label="删除这笔花费">${icon("trash")}</button></div>
+    <span class="row-edit-hint" aria-hidden="true">${icon("chevron")}</span>
   </div>`;
 }
 function renderExpenseCategories() {
@@ -647,7 +659,7 @@ function fillPeopleControls(selectedPayer, selectedSplit) {
   $("#expensePayer").value = people.some((p) => p.id === selectedPayer) ? selectedPayer : people[0].id;
   const split = selectedSplit && selectedSplit.length ? selectedSplit.filter((id) => people.some((p) => p.id === id)) : people.map((p) => p.id);
   const finalSplit = split.length ? split : people.map((p) => p.id);
-  $("#splitPicker").innerHTML = people.map((p) => `<label class="split-person ${finalSplit.includes(p.id) ? "checked" : ""}" style="--person:${esc(p.color)};--person-soft:${esc(p.soft)}"><input type="checkbox" value="${esc(p.id)}" ${finalSplit.includes(p.id) ? "checked" : ""}><span class="avatar" aria-hidden="true" style="background:${esc(p.color)}">${esc(initials(p.name))}</span><span>${esc(p.name)}</span><span class="checkmark" aria-hidden="true">${icon("check")}</span></label>`).join("");
+  $("#splitPicker").innerHTML = people.map((p) => `<label class="split-person ${finalSplit.includes(p.id) ? "checked" : ""}" style="--person:${esc(getPerson(p.id).textColor)};--person-soft:${esc(p.soft)}"><input type="checkbox" value="${esc(p.id)}" ${finalSplit.includes(p.id) ? "checked" : ""}><span class="avatar" aria-hidden="true" style="background:${esc(p.color)}">${esc(initials(p.name))}</span><span>${esc(p.name)}</span><span class="checkmark" aria-hidden="true">${icon("check")}</span></label>`).join("");
 }
 function updateExpensePreview() {
   const currency = $("#expenseCurrency").value;
@@ -670,7 +682,8 @@ function openExpenseModal(id = null, trigger = null) {
   $("#expenseModalEyebrow").textContent = exp ? "EDIT AN EXPENSE" : "ADD AN EXPENSE";
   $("#deleteExpenseBtn").classList.toggle("hidden", !exp);
   $("#expenseDate").min = state.trip.startDate; $("#expenseDate").max = state.trip.endDate;
-  $("#expenseCurrency").innerHTML = Object.entries(CURRENCY_META).map(([code, m]) => `<option value="${code}">${code} · ${esc(m.name)}</option>`).join("");
+  const shortNames = { CNY: "人民币", MYR: "马币", THB: "泰铢", USD: "美元", SGD: "新币" };
+  $("#expenseCurrency").innerHTML = Object.entries(CURRENCY_META).map(([code]) => `<option value="${code}">${code} ${shortNames[code] || code}</option>`).join("");
   selectedCategory = exp?.category || "餐饮";
   renderExpenseCategories();
   $("#expenseTitle").value = exp?.title || "";
@@ -791,7 +804,7 @@ function renderPhotosIfNeeded(force = false) {
     <div class="photo-grid">${g.photos.map((photo) => {
       const ratio = photo.width && photo.height ? `${photo.width} / ${photo.height}` : "4 / 3";
       const dayLabel = photo.dayId && days.find((d) => d.id === photo.dayId) ? dateShort(days.find((d) => d.id === photo.dayId).date) : "";
-      return `<button type="button" class="photo-card" data-photo-id="${esc(photo.id)}" aria-label="查看照片：${esc(photo.caption || "旅行照片")}">
+      return `<button type="button" class="photo-card" data-photo-id="${esc(photo.id)}" title="点开查看或修改备注">
         <span class="photo-image-wrap" style="aspect-ratio:${ratio}"><span class="photo-placeholder">${icon("image")}</span><img data-photo-src="${esc(photo.id)}" alt="${esc(photo.caption || "旅行照片")}" style="aspect-ratio:${ratio}" loading="lazy" decoding="async"><span class="photo-fail hidden">加载失败 · 点此重试</span></span>
         <span class="photo-caption">${photo.caption ? `<b>${esc(photo.caption)}</b>` : `<b>给这一刻写句备注</b>`}<small>${icon("pin")}${esc([photo.location || "未标记地点", dayLabel].filter(Boolean).join(" · "))}</small></span>
       </button>`;
@@ -1171,6 +1184,18 @@ function setActiveTabFromHash() {
     link.classList.toggle("active", active);
     if (active) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current");
   }
+  const fab = $("#fabAdd"), lbl = $("#fabLabel");
+  if (fab && lbl) {
+    const conf = {
+      itinerary: ["加一天", "添加一天行程"],
+      ledger: ["记一笔", "记一笔花费"],
+      photos: ["传照片", "上传照片"],
+    }[tab];
+    lbl.textContent = conf[0];
+    fab.removeAttribute("aria-label");
+    fab.title = conf[1];
+    fab.dataset.tab = tab;
+  }
 }
 function bindEvents() {
   window.addEventListener("hashchange", () => {
@@ -1243,7 +1268,17 @@ function bindEvents() {
   $("#copyShareBtn").addEventListener("click", copyShare);
   $("#nativeShareBtn").addEventListener("click", nativeShare);
   $("#rotateBtn").addEventListener("click", rotateLink);
-  $("#toggleShareVis").addEventListener("click", () => { const i = $("#shareLinkInput"); i.type = i.type === "password" ? "text" : "password"; });
+  $("#toggleShareVis").addEventListener("click", (e) => {
+    const i = $("#shareLinkInput"); i.type = i.type === "password" ? "text" : "password";
+    e.currentTarget.textContent = i.type === "password" ? "显示" : "隐藏";
+  });
+
+  $("#fabAdd").addEventListener("click", (e) => {
+    const tab = e.currentTarget.dataset.tab || "itinerary";
+    if (tab === "ledger") openExpenseModal(null, e.currentTarget);
+    else if (tab === "photos") openPhotoUpload(e.currentTarget);
+    else openDayModal(null, e.currentTarget);
+  });
 
   $("#addDayBtn").addEventListener("click", (e) => openDayModal(null, e.currentTarget));
   $("#dayFilters").addEventListener("click", (e) => {
@@ -1256,8 +1291,12 @@ function bindEvents() {
   $("#addExpenseBtn").addEventListener("click", (e) => openExpenseModal(null, e.currentTarget));
   $("#ledgerContent").addEventListener("click", (e) => {
     if (e.target.closest('[data-action="add-expense"]')) { openExpenseModal(null, e.target.closest("button")); return; }
-    const edit = e.target.closest("[data-edit-expense]"); if (edit) { openExpenseModal(edit.dataset.editExpense, edit); return; }
-    const del = e.target.closest("[data-delete-expense]"); if (del) deleteExpenseById(del.dataset.deleteExpense, del);
+    const row = e.target.closest(".expense-row[data-edit-expense]"); if (row) openExpenseModal(row.dataset.editExpense, row);
+  });
+  $("#ledgerContent").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const row = e.target.closest?.(".expense-row[data-edit-expense]"); if (!row || e.target !== row) return;
+    e.preventDefault(); openExpenseModal(row.dataset.editExpense, row);
   });
   // 筛选只更新列表子节点，不重绘 <select> 本身（保留键盘焦点）。
   $("#ledgerContent").addEventListener("change", (e) => {
