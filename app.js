@@ -88,9 +88,11 @@ function setSync(mode) {
 async function api(path, options = {}) {
   const headers = { ...(options.headers || {}) };
   if (token) headers.Authorization = "Bearer " + token;
-  if (options.body !== undefined) headers["Content-Type"] = "application/json";
+  const { rawBody, ...requestOptions } = options;
+  if (rawBody !== undefined) headers["Content-Type"] = rawBody.type || "application/octet-stream";
+  else if (requestOptions.body !== undefined) headers["Content-Type"] = "application/json";
   let res;
-  try { res = await fetch(API_BASE + path, { ...options, headers, cache: "no-store" }); }
+  try { res = await fetch(API_BASE + path, { ...requestOptions, headers, cache: "no-store", body: rawBody !== undefined ? rawBody : requestOptions.body }); }
   catch (err) { const e = new Error("网络暂时不可用，请检查连接后重试"); e.offline = true; throw e; }
   let data = null;
   try { data = await res.json(); } catch (_) {}
@@ -653,10 +655,7 @@ function compressImage(file, maxDim = 1600, quality = 0.8) {
         if (bitmap.close) bitmap.close();
         canvas.toBlob((blob) => {
           if (!blob) return reject(new Error("这张照片无法压缩，请换成 JPG / PNG 再试"));
-          const reader = new FileReader();
-          reader.onerror = () => reject(new Error("读取照片失败"));
-          reader.onload = () => resolve({ dataUrl: reader.result, width: w, height: h, bytes: blob.size });
-          reader.readAsDataURL(blob);
+          resolve({ blob, width: w, height: h, bytes: blob.size });
         }, "image/jpeg", quality);
       } catch (err) { if (bitmap.close) bitmap.close(); reject(err); }
     }).catch(() => reject(new Error("这张照片无法读取，请换成 JPG / PNG 再试")));
@@ -681,7 +680,8 @@ async function submitPhotoUpload(e) {
       catch (err) { failedMsg = err.message; break; }
       $("#progressText").textContent = `正在上传第 ${i + 1} / ${selectedFiles.length} 张，请别关闭…`;
       try {
-        const data = await api("/api/photo", { method: "POST", body: JSON.stringify({ baseRev: currentRev, dataUrl: compressed.dataUrl, dayId, location, caption }) });
+        const query = new URLSearchParams({ baseRev: String(currentRev), dayId, location, caption }).toString();
+        const data = await api("/api/photo-binary?" + query, { method: "POST", rawBody: compressed.blob });
         applyState(data); uploaded += 1;
       } catch (err) {
         if (err.status === 401) { onAuthLost(); return; }
