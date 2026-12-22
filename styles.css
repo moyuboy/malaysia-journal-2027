@@ -24,6 +24,7 @@ svg{width:1.25em;height:1.25em;fill:none;stroke:currentColor;stroke-width:1.8;st
 .hidden{display:none!important}
 .eyebrow{font-family:var(--sans);font-size:11px;font-weight:800;letter-spacing:.19em;text-transform:uppercase;color:var(--coral)}
 .spacer{flex:1}
+.break-mobile{display:none}
 ::selection{background:#f5c7ad;color:var(--ink)}
 
 /* Gate */
@@ -413,6 +414,7 @@ dialog.modal[open]{display:flex;align-items:center;justify-content:center;width:
   .toast{bottom:96px}
   .ledger-wrap,.photos-wrap{padding-top:29px}
   .light-heading .btn{padding:9px 16px;font-size:12.5px}
+  br.break-mobile{display:block}
   .total-card{padding:23px 21px;flex-direction:column;gap:15px;border-radius:22px}
   .total-amount strong{font-size:52px}
   .total-side{border-left:0;border-top:1px solid rgba(255,255,255,.16);padding:13px 0 0;max-width:none}
