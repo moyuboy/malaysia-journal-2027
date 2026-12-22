@@ -6,7 +6,6 @@ import {
   LUNAR, ROUTE, esc, icon, parseYmd, ymdOf, dateShort, weekdayOf,
   initials, getTheme, prefersReducedMotion,
 } from "./js/ui.js";
-import { ApiError } from "./js/api.js";
 import { createApiClient } from "./js/api.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -19,6 +18,7 @@ const api = createApiClient({ baseUrl: API_BASE, getToken: () => token });
 
 /* ---------------- 会话与状态（状态字段尽量单一职责） ---------------- */
 let token = window.__BOOT_TOKEN__ || sessionStorage.getItem(TOKEN_KEY) || "";
+if (window.__BOOT_TOKEN__) { try { delete window.__BOOT_TOKEN__; } catch (_) {} }
 let state = null;
 let currentRev = 0;
 let cityFilter = "全部";
@@ -265,6 +265,7 @@ async function boot({ force = false } = {}) {
     history.replaceState(null, "", location.pathname + location.search + "#itinerary");
   }
   if (!token) { showGate("打开你和姐姐的专属邀请链接，就能一起写下这趟旅行。"); return; }
+  try { localStorage.setItem(TOKEN_KEY, token); } catch (_) {} // 首次打开后记住设备，免每次重发链接
   if (!state) showGate("正在打开只属于你们的旅行手记…", "loading");
   setSync("syncing", "连接中");
   try {
@@ -656,7 +657,7 @@ function updateExpensePreview() {
   const v = validateExpenseInput({ amount, currency, rate, splitBetween: split });
   if (!v.ok) { $("#splitPreview").innerHTML = `<span>${esc(v.error)}</span>`; $("#splitPreview").classList.toggle("preview-invalid", Boolean(amount)); return v; }
   $("#splitPreview").classList.remove("preview-invalid");
-  const amountCents = v.amountCents, symbol = currencyOf(currency).symbol;
+  const symbol = currencyOf(currency).symbol;
   const breakdown = split.map((id) => `${getPerson(id).name} ${formatCny(v.shares[id])}`).join(" · ");
   $("#splitPreview").innerHTML = `${symbol}${esc(amount)}${currency !== "CNY" ? ` × ${esc(String(rate))} = ` : " = "}<b>${formatCny(v.cnyCents)}</b><br><span>${split.length === 1 ? "由一人承担" : esc(breakdown)}</span>`;
   return v;
@@ -1150,12 +1151,13 @@ function askConfirm(title, text, okText = "确认") {
   if (confirmResolver) { const r = confirmResolver; confirmResolver = null; r(false); }
   $("#confirmTitle").textContent = title; $("#confirmText").textContent = text; $("#confirmOk").textContent = okText;
   const d = $("#confirmDialog");
-  if (!d.open) d.showModal();
+  if (!d.open) { d.showModal(); lockBody(); }
   return new Promise((resolve) => { confirmResolver = resolve; });
 }
 function resolveConfirm(value) {
   const d = $("#confirmDialog");
   if (d.open) d.close();
+  syncModalLockClass();
   if (confirmResolver) { const r = confirmResolver; confirmResolver = null; r(value); }
 }
 
