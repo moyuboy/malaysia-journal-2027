@@ -2,25 +2,15 @@ import {
   CATEGORIES, CURRENCY_META, currencyOf, formatMoney, formatCny,
   computeLedger, allocateShare, previewExpense,
 } from "./js/finance.js";
+import {
+  LUNAR, ROUTE, WEEKDAYS, esc, icon, parseYmd, ymdOf, dateShort, weekdayOf,
+  initials, getTheme, getCategory,
+} from "./js/ui.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 const API_BASE = (window.TRIP_CONFIG && window.TRIP_CONFIG.apiBase) || "";
 const TOKEN_KEY = "my2027journal.token";
-const LUNAR = {
-  "2027-02-01": "腊月廿五", "2027-02-02": "腊月廿六", "2027-02-03": "腊月廿七", "2027-02-04": "腊月廿八",
-  "2027-02-05": "除夕", "2027-02-06": "正月初一", "2027-02-07": "正月初二", "2027-02-08": "正月初三",
-  "2027-02-09": "正月初四", "2027-02-10": "正月初五",
-};
-const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-const ROUTE = ["上海", "槟城", "兰卡威", "吉隆坡", "上海"];
-const CITY_THEMES = {
-  "槟城": { color: "#B55C3E", soft: "#F8EBE4", group: "#C36A4C" },
-  "兰卡威": { color: "#137977", soft: "#E1F1ED", group: "#2A9189" },
-  "吉隆坡": { color: "#A57828", soft: "#F9F0DA", group: "#BA8937" },
-  "上海": { color: "#436E80", soft: "#E7F0F4", group: "#527E92" },
-};
-
 let token = localStorage.getItem(TOKEN_KEY) || "";
 let state = null;
 let currentRev = 0;
@@ -43,30 +33,9 @@ let photoUrls = new Map();
 let uploadBusy = false;
 
 /* --------------------------- basic helpers --------------------------- */
-function esc(value) {
-  return String(value ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
-}
-function icon(name, cls = "") {
-  return `<svg class="${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
-}
-function parseYmd(ymd) {
-  const [y, m, d] = String(ymd || "").split("-").map(Number);
-  return new Date(y || 2027, (m || 1) - 1, d || 1);
-}
-function ymdOf(date) {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-}
-function dateShort(ymd) {
-  const d = parseYmd(ymd);
-  return `${d.getMonth() + 1}月${d.getDate()}日`;
-}
-function weekdayOf(ymd) { return WEEKDAYS[parseYmd(ymd).getDay()]; }
-function initials(name) { return Array.from(String(name || "人").trim())[0] || "人"; }
 function getPerson(id) {
   return (state?.trip.participants || []).find((p) => p.id === id) || { id, name: "未知", color: "#87918B", soft: "#EDF0ED" };
 }
-function getTheme(day) { return CITY_THEMES[day?.city] || { color: "#426F70", soft: "#E8F1EF", group: "#478382" }; }
-function getCategory(name) { return CATEGORIES.find((c) => c.name === name) || CATEGORIES[CATEGORIES.length - 1]; }
 function toast(message, type = "success") {
   const el = $("#toast");
   el.textContent = message;
@@ -151,7 +120,7 @@ function onAuthLost() {
   token = "";
   localStorage.removeItem(TOKEN_KEY);
   state = null;
-  showGate("这个私人链接已失效，可能被重新生成过。请向同行人确认最新链接。", "invalid");
+  showGate("这个私人链接已失效，可能被重新生成过。请向姐姐确认最新链接。", "invalid");
 }
 async function mutate(op, payload, successMessage) {
   if (isMutating) { toast("正在保存上一条，稍等一下", "error"); return null; }
@@ -202,12 +171,12 @@ async function boot(useToken = "") {
     localStorage.setItem(TOKEN_KEY, token);
     history.replaceState(null, "", location.pathname + location.search + "#itinerary");
   } else if (useToken) token = useToken;
-  if (!token) { showGate("打开你和同行人收到的私人邀请链接，就能一起写下这趟旅行。"); return; }
+  if (!token) { showGate("打开你和姐姐的专属邀请链接，就能一起写下这趟旅行。"); return; }
   if (!state) showGate("正在打开只属于你们的旅行手记…", "loading");
   let data;
   try { data = await api("/api/state", { method: "GET" }); }
   catch (err) {
-    if (err.status === 401) { token = ""; localStorage.removeItem(TOKEN_KEY); showGate("这个私人链接无效或已失效，请向同行人确认最新链接。", "invalid"); }
+    if (err.status === 401) { token = ""; localStorage.removeItem(TOKEN_KEY); showGate("这个私人链接无效或已失效，请向姐姐确认最新链接。", "invalid"); }
     else if (err.offline) showGate("暂时连不上云端。检查网络后再试一次。", "retry");
     else showGate("手记暂时打不开，请稍后再试。", "retry");
     return;
@@ -237,7 +206,7 @@ function renderTripMeta() {
   const a = parseYmd(t.startDate), b = parseYmd(t.endDate);
   $("#dateRange").textContent = `${a.getFullYear()}.${String(a.getMonth() + 1).padStart(2, "0")}.${String(a.getDate()).padStart(2, "0")} — ${String(b.getMonth() + 1).padStart(2, "0")}.${String(b.getDate()).padStart(2, "0")}`;
   const totalDays = Math.round((parseYmd(t.endDate) - parseYmd(t.startDate)) / 86400000) + 1;
-  $("#tripLength").textContent = `${totalDays}天 · ${totalDays - 1}晚 · 三人同行`;
+  $("#tripLength").textContent = `${totalDays}天 · ${totalDays - 1}晚 · 两人共记`;
   $("#routeLine").innerHTML = ROUTE.map((s) => `<span class="route-stop"><span class="stop-dot"></span>${esc(s)}</span>`).join("");
   const today = new Date(); today.setHours(0, 0, 0, 0);
   const start = parseYmd(t.startDate), end = parseYmd(t.endDate);
@@ -377,13 +346,13 @@ function renderLedger() {
   const legend = categories.map(([name, cents]) => { const c = getCategory(name); return `<span><i style="background:${c.color}"></i>${esc(name)} ${(ledger.totalCnyCents ? cents / ledger.totalCnyCents * 100 : 0).toFixed(0)}%</span>`; }).join("");
   const bar = categories.map(([name, cents]) => `<span style="width:${Math.max(1, cents / Math.max(1, ledger.totalCnyCents) * 100).toFixed(2)}%;background:${getCategory(name).color}"></span>`).join("");
   const side = expenses.length
-    ? `<div class="eyebrow">SPENDING MIX</div><p>三个人的共同花费，按类别拆开看。</p><div class="category-bar">${bar}</div><div class="category-legend">${legend}</div>`
+    ? `<div class="eyebrow">SPENDING MIX</div><p>我和姐姐的共同花费，按类别拆开看。</p><div class="category-bar">${bar}</div><div class="category-legend">${legend}</div>`
     : `<div class="eyebrow">HOW IT WORKS</div><p>记下谁付了钱、这笔钱由谁一起分。系统会自动算出垫付、应承担和谁欠谁。</p><button type="button" class="btn btn-small" data-action="add-expense">${icon("plus")}记下第一笔</button>`;
   const peopleHtml = ledger.balances.map((p) => {
     const netClass = p.netCents > 0 ? "positive" : p.netCents < 0 ? "negative" : "zero";
     const netText = p.netCents > 0 ? `应收 ${formatCny(p.netCents)}` : p.netCents < 0 ? `应付 ${formatCny(-p.netCents)}` : "已两清";
     return `<div class="person-card" style="--person:${p.color};--person-soft:${p.soft}">
-      <div class="person-head"><span class="avatar">${esc(initials(p.name))}</span><div><div class="person-name">${esc(p.name)}</div><div class="person-role">${p.netCents > 0 ? "垫付得比较多" : p.netCents < 0 ? "待还一点给同行人" : "当前不用收付"}</div></div></div>
+      <div class="person-head"><span class="avatar">${esc(initials(p.name))}</span><div><div class="person-name">${esc(p.name)}</div><div class="person-role">${p.netCents > 0 ? "垫付得比较多" : p.netCents < 0 ? "待还一点给对方" : "当前不用收付"}</div></div></div>
       <div class="person-lines"><div><span>已垫付</span><b>${formatCny(p.paidCents)}</b></div><div><span>应承担</span><b>${formatCny(p.owedCents)}</b></div></div>
       <div class="net-line ${netClass}">${netText}</div>
     </div>`;
@@ -392,7 +361,7 @@ function renderLedger() {
   if (!expenses.length) {
     settleHtml = `<div class="settled">${icon("wallet")}还没有花费。记下第一笔，谁欠谁马上算给你看。</div>`;
   } else if (!ledger.settlement.length) {
-    settleHtml = `<div class="settled">${icon("check")}太棒了，三个人目前彼此两清。</div>`;
+    settleHtml = `<div class="settled">${icon("check")}太棒了，两个人目前彼此两清。</div>`;
   } else {
     settleHtml = `<div class="transfer-list">` + ledger.settlement.map((tr) => {
       const from = getPerson(tr.from), to = getPerson(tr.to);
@@ -426,12 +395,12 @@ function renderLedger() {
       <div>
         <div class="eyebrow">TOTAL SPENT · 总花费</div>
         <div class="total-amount">${bigMoney(ledger.totalCnyCents)}</div>
-        <p class="total-meta">共 ${expenses.length} 笔花费 · 折算为人民币 · 三人同行</p>
+        <p class="total-meta">共 ${expenses.length} 笔花费 · 折算为人民币 · 我和姐姐共记</p>
         ${currencyChips ? `<div class="currency-chips">${currencyChips}</div>` : ""}
       </div>
       <div class="total-side">${side}</div>
     </div>
-    <div class="section-mini-title">三个人的账 <small>已垫付 − 应承担 = 应收 / 应付</small></div>
+    <div class="section-mini-title">两个人的账 <small>已垫付 − 应承担 = 应收 / 应付</small></div>
     <div class="people-grid">${peopleHtml}</div>
     <div class="settle-panel">
       <div class="panel"><h3>这样结清最简单</h3><p class="panel-sub">只显示最少的转账步骤。“甲付给乙”即甲把欠款转给乙。</p>${settleHtml}</div>
@@ -539,15 +508,15 @@ async function deleteExpenseById(id) {
 
 /* ------------------------------- people ------------------------------- */
 function openPeopleModal() {
-  $("#peopleInputs").innerHTML = state.trip.participants.map((p) => `<label class="people-input-row" style="--person:${p.color}"><span class="avatar" style="background:${p.color}">${esc(initials(p.name))}</span><input type="text" data-person-id="${esc(p.id)}" maxlength="12" value="${esc(p.name)}" aria-label="同行人名字"><small>共享名单</small></label>`).join("");
+  $("#peopleInputs").innerHTML = state.trip.participants.map((p) => `<label class="people-input-row" style="--person:${p.color}"><span class="avatar" style="background:${p.color}">${esc(initials(p.name))}</span><input type="text" data-person-id="${esc(p.id)}" maxlength="12" value="${esc(p.name)}" aria-label="名字"><small>共享名单</small></label>`).join("");
   $("#peopleDialog").showModal();
 }
 async function submitPeople(e) {
   e.preventDefault();
   const participants = state.trip.participants.map((p) => ({ id: p.id, name: $(`[data-person-id="${p.id}"]`, $("#peopleInputs")).value.trim() }));
   if (participants.some((p) => !p.name)) { toast("名字不能为空", "error"); return; }
-  if (new Set(participants.map((p) => p.name)).size !== participants.length) { toast("三个人的名字不能重复", "error"); return; }
-  const result = await mutate("updateParticipants", { participants }, "同行人的名字已更新");
+  if (new Set(participants.map((p) => p.name)).size !== participants.length) { toast("两个人的名字不能重复", "error"); return; }
+  const result = await mutate("updateParticipants", { participants }, "共享名单已更新");
   if (result) $("#peopleDialog").close();
 }
 
@@ -860,7 +829,7 @@ function bindEvents() {
   $("#deleteExpenseBtn").addEventListener("click", () => { if (editingExpenseId) deleteExpenseById(editingExpenseId); });
   $("#expenseDialog").addEventListener("close", () => { editingExpenseId = null; });
 
-  // people: click on "三人同行" meta item (second meta-item)
+  // 账本成员：点击首页的第二个 meta-item（我和姐姐）改名
   document.querySelectorAll(".hero-meta .meta-item")[1].addEventListener("click", openPeopleModal);
   document.querySelectorAll(".hero-meta .meta-item")[1].style.cursor = "pointer";
   $("#peopleForm").addEventListener("submit", submitPeople);

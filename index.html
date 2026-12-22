@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#f6f0e4">
   <meta name="robots" content="noindex, nofollow, noarchive, nosnippet">
   <meta name="referrer" content="no-referrer">
-  <meta name="description" content="一本只属于同行人的私人旅行手记。">
+  <meta name="description" content="一本只属于我和姐姐的私人旅行手记。">
   <title>南洋十日 · 私人旅行手记</title>
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
@@ -39,8 +39,8 @@
     <div class="gate-card">
       <div class="seal">南<br>洋</div>
       <div class="eyebrow">A PRIVATE TRAVEL JOURNAL</div>
-      <h1>只属于同行人的<br>旅行手记</h1>
-      <p id="gateMessage">打开你和同行人收到的私人邀请链接，就能一起写下这趟旅行。</p>
+      <h1>只属于我和姐姐的<br>旅行手记</h1>
+      <p id="gateMessage">打开你和姐姐的专属邀请链接，就能一起写下这趟旅行。</p>
       <div id="gateAction" class="gate-action"></div>
       <p class="gate-foot">没有公开主页 · 不会被搜索到 · 只有持链接的人能进入</p>
     </div>
@@ -74,7 +74,7 @@
             <div class="route-line" id="routeLine" aria-label="旅行路线"></div>
             <div class="hero-meta">
               <div class="meta-item"><svg><use href="#i-calendar"/></svg><span><b id="dateRange"></b><small id="tripLength"></small></span></div>
-              <div class="meta-item"><svg><use href="#i-people"/></svg><span><b>三人同行</b><small>一起出发，一起回家</small></span></div>
+              <div class="meta-item"><svg><use href="#i-people"/></svg><span><b>我和姐姐</b><small>两个人的共享手记</small></span></div>
               <div class="meta-item countdown-item"><span class="countdown-num" id="countdownNum">—</span><span><b id="countdownLabel">距出发</b><small>天</small></span></div>
             </div>
           </div>
@@ -153,7 +153,7 @@
             <div>
               <div class="eyebrow">TRAVEL LEDGER</div>
               <h2>一路花了多少，<br class="break-mobile">谁又替谁垫了付</h2>
-              <p>每一笔都算进总账。外币按记账时填写的汇率折成人民币，三个人自动算清。</p>
+              <p>每一笔都算进总账。外币按记账时填写的汇率折成人民币，我和姐姐的账自动算清。</p>
             </div>
             <button type="button" class="btn btn-coral" id="addExpenseBtn"><svg><use href="#i-plus"/></svg><span>记一笔花费</span></button>
           </div>
@@ -213,7 +213,7 @@
           <label class="field"><span>酒店</span><input type="text" id="dayHotel" maxlength="220" placeholder="酒店名 · 入住日期 · 晚数"></label>
         </div>
         <label class="field"><span>当天安排 <small>每行一条，格式：时间｜安排</small></span><textarea id="daySchedule" rows="7" placeholder="08:30｜早餐&#10;10:00｜出门逛乔治市&#10;18:00｜晚饭"></textarea></label>
-        <label class="field"><span>小提醒 <small>选填</small></span><textarea id="dayTip" rows="2" maxlength="500" placeholder="给同行人的一句提醒"></textarea></label>
+        <label class="field"><span>小提醒 <small>选填</small></span><textarea id="dayTip" rows="2" maxlength="500" placeholder="给自己和姐姐的一句提醒"></textarea></label>
       </div>
       <div class="modal-foot">
         <button type="button" class="btn btn-text danger hidden" id="deleteDayBtn"><svg><use href="#i-trash"/></svg>删除这一天</button>
@@ -245,7 +245,7 @@
         </div>
         <p class="rate-hint" id="rateHint"></p>
         <div class="field"><span>谁一起分摊？ <small>只勾参与这笔消费的人</small></span><div id="splitPicker" class="split-picker"></div></div>
-        <label class="field"><span>备注 <small>选填</small></span><input type="text" id="expenseNote" maxlength="300" placeholder="例如：三人的早餐、已经按实际汇率换算"></label>
+        <label class="field"><span>备注 <small>选填</small></span><input type="text" id="expenseNote" maxlength="300" placeholder="例如：两个人的早餐、已经按实际汇率换算"></label>
         <div class="split-preview" id="splitPreview">填上金额，就知道每个人该出多少。</div>
       </div>
       <div class="modal-foot">
@@ -257,15 +257,15 @@
     </form>
   </dialog>
 
-  <!-- 同行人 -->
+  <!-- 账本成员（固定为我和姐姐两位，可改称呼） -->
   <dialog id="peopleDialog" class="modal modal-small">
     <form method="dialog" id="peopleForm" class="modal-form">
       <div class="modal-head">
-        <div><div class="eyebrow">THE THREE OF US</div><h3>给同行的人改个名字</h3></div>
+        <div><div class="eyebrow">THE TWO OF US</div><h3>给账本里的两个人改名</h3></div>
         <button type="button" class="icon-btn" data-close="peopleDialog" aria-label="关闭"><svg><use href="#i-close"/></svg></button>
       </div>
       <div class="modal-body">
-        <p class="form-note">默认是“我、姐姐、同行人”。改成你们习惯的称呼后，付款人、分摊和欠款都会一起更新；已有账目的金额不变。</p>
+        <p class="form-note">目前是“我、姐姐”两位。改成你们习惯的称呼后，付款人、分摊和欠款都会一起更新；已有账目的金额不变。</p>
         <div id="peopleInputs" class="people-inputs"></div>
       </div>
       <div class="modal-foot">
@@ -282,7 +282,7 @@
         <button type="button" class="icon-btn" data-close="shareDialog" aria-label="关闭"><svg><use href="#i-close"/></svg></button>
       </div>
       <div class="modal-body">
-        <div class="share-art"><svg><use href="#i-sparkle"/></svg><span>一把只交给同行人的钥匙</span></div>
+        <div class="share-art"><svg><use href="#i-sparkle"/></svg><span>一把只交给你和姐姐的钥匙</span></div>
         <p class="share-explain">这是一条<b>私人邀请链接</b>。打开它就能查看并编辑同一份行程、账本和照片，不需要注册。链接里带着进门钥匙，请只转给姐姐，不要发到群里或公开平台。</p>
         <div class="share-link-box"><input type="text" id="shareLinkInput" readonly aria-label="私人邀请链接"><button type="button" class="btn btn-ink btn-small" id="copyShareBtn">复制链接</button></div>
         <div class="share-actions"><button type="button" class="btn btn-line" id="nativeShareBtn"><svg><use href="#i-share"/></svg>用系统分享</button><button type="button" class="btn btn-text" id="rotateBtn">重新生成链接</button></div>

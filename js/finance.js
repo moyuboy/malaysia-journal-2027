@@ -1,4 +1,4 @@
-// 纯函数：所有金额以「分」为整数计算，避免三人均摊的浮点误差。
+// 纯函数：所有金额以「分」为整数计算，避免多人均摊的浮点误差。
 export const CURRENCY_META = {
   CNY: { symbol: "¥", name: "人民币" },
   MYR: { symbol: "RM", name: "马来西亚林吉特" },
