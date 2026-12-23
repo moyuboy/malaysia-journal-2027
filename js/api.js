@@ -1,4 +1,5 @@
-// API 通信层：每个请求捕获当时的 reqToken（防旧请求迟到覆盖新会话），返回结构化错误码。
+// API 通讯层（v2）：每个请求捕获当时的 reqToken（防旧请求迟到覆盖新会话），返回结构化错误码。
+// 新前端统一走 /api/trips/:id/... 路径；鉴权仍只用 Authorization: Bearer <token>，token 不进 URL 路径。
 export class ApiError extends Error {
   constructor(message, { status = 0, code = "UNKNOWN", offline = false } = {}) {
     super(message);
@@ -42,10 +43,11 @@ export function createApiClient({ baseUrl, getToken }) {
         404: "这条内容已被删除或不存在",
         405: "当前请求方式不受支持",
         409: "对方刚刚更新了内容，请刷新后再试",
-        413: "内容过大，请压缩后再试",
+        413: "内容过大，请压缩后再传",
         429: "请求太频繁，请稍后再试",
+        500: "服务器开了个小差，请稍后再试",
+        507: "这趟旅行的记录太大，暂时无法载入",
       };
-      // 网关拒绝时可能没有 CORS，res.ok 到达这里说明非网关拒绝或网关已回 CORS；带上状态码避免误报离线。
       const message = (data && typeof data.error === "string" && data.error) || fallbackByStatus[res.status] || `请求失败（HTTP ${res.status}）`;
       throw new ApiError(message, { status: res.status, code: data?.code || `HTTP_${res.status}` });
     }
@@ -53,22 +55,42 @@ export function createApiClient({ baseUrl, getToken }) {
     return { data, reqToken };
   }
 
+  const tripPath = (tripId) => `/api/trips/${encodeURIComponent(tripId)}`;
+
   return {
-    getState: (opts) => request("/api/state", { method: "GET", signal: opts?.signal }),
-    getMediaUrl: (pid, signal) => request(`/api/media?pid=${encodeURIComponent(pid)}`, { method: "GET", signal }),
-    mutate: (baseRev, op, payload, signal) => request("/api/mutate", { method: "POST", body: { baseRev, op, payload }, signal }),
-    uploadPhoto: (baseRev, blob, meta, signal) => {
+    // 总站：空间级列表 / 新建
+    listTrips: (opts = {}) => request("/api/trips", { method: "GET", signal: opts.signal }),
+    createTrip: (input, opts = {}) => request("/api/trips", { method: "POST", body: input, signal: opts.signal }),
+
+    // 单趟旅行：状态读取与写入
+    getTripState: (tripId, opts = {}) => request(`${tripPath(tripId)}/state`, { method: "GET", signal: opts.signal }),
+    getMediaUrl: (tripId, pid, signal) => request(`${tripPath(tripId)}/media?pid=${encodeURIComponent(pid)}`, { method: "GET", signal }),
+    mutate: (tripId, baseRev, op, payload, opts = {}) => request(`${tripPath(tripId)}/mutate`, {
+      method: "POST", body: { baseRev, op, payload }, signal: opts.signal,
+    }),
+    uploadPhoto: (tripId, baseRev, blob, meta = {}, signal) => {
+      // 新客户端总是携带 date（可为空串）与 uploadedBy；不再写兼容字段 dayId。
       const query = new URLSearchParams({
         baseRev: String(baseRev),
-        dayId: meta.dayId || "",
+        date: typeof meta.date === "string" ? meta.date : "",
+        uploadedBy: typeof meta.uploadedBy === "string" ? meta.uploadedBy : "",
         location: meta.location || "",
         caption: meta.caption || "",
         width: meta.width ? String(meta.width) : "",
         height: meta.height ? String(meta.height) : "",
       }).toString();
-      return request(`/api/photo-binary?${query}`, { method: "POST", rawBody: blob, signal });
+      return request(`${tripPath(tripId)}/photo-binary?${query}`, { method: "POST", rawBody: blob, signal });
     },
-    deletePhoto: (baseRev, id, signal) => request("/api/delete-photo", { method: "POST", body: { baseRev, id }, signal }),
-    rotateToken: (baseRev, signal) => request("/api/rotate", { method: "POST", body: { baseRev }, signal }),
+    deletePhoto: (tripId, baseRev, id, signal) => request(`${tripPath(tripId)}/delete-photo`, {
+      method: "POST", body: { baseRev, id }, signal,
+    }),
+    archiveTrip: (tripId, baseRev, archived, signal) => request(`${tripPath(tripId)}/archive`, {
+      method: "POST", body: { baseRev, archived: !!archived }, signal,
+    }),
+
+    // 空间级：重新生成全部旅行的邀请链接
+    rotateToken: (baseRev, signal) => request("/api/rotate", {
+      method: "POST", body: baseRev === undefined ? {} : { baseRev }, signal,
+    }),
   };
 }
