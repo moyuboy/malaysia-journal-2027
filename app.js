@@ -27,6 +27,8 @@ let state = null;
 let currentRev = 0;
 let cityFilter = "全部";
 let ledgerFilters = { category: "全部", payer: "全部" };
+const scrollByTab = { itinerary: 0, ledger: 0, photos: 0 };
+let activeTab = "itinerary";
 let photoGroupMode = "day";
 let selectedCategory = "餐饮";
 let isMutating = false;
@@ -93,6 +95,8 @@ function notify(message, type = "success", dialogId = null) {
   if (alertEl) {
     alertEl.textContent = message;
     alertEl.classList.remove("hidden");
+    alertEl.classList.toggle("alert-success", type === "success");
+    alertEl.setAttribute("role", type === "error" ? "alert" : "status");
     alertEl.scrollIntoView({ block: "nearest", behavior: prefersMotionSafeBehavior() });
   }
   if (!alertEl || type === "success") {
@@ -107,7 +111,7 @@ function clearAlert(dialogId) {
   const map = { dayDialog: "#dayAlert", expenseDialog: "#expenseAlert", peopleDialog: "#peopleAlert", shareDialog: "#shareAlert", photoUploadDialog: "#photoAlert", photoViewDialog: "#photoViewAlert" };
   const sel = map[dialogId];
   const el = sel ? $(sel) : null;
-  if (el) { el.textContent = ""; el.classList.add("hidden"); }
+  if (el) { el.textContent = ""; el.classList.add("hidden"); el.classList.remove("alert-success"); el.setAttribute("role", "alert"); }
 }
 
 function setSync(mode, customText = "") {
@@ -229,13 +233,12 @@ function restoreFocusSoon() {
   }, 30);
 }
 function isDialogDirty(id) {
-  const form = $(`#${id} form`);
   if (id === "photoUploadDialog") {
     if (uploadBusy) return true;
     return selectedFiles.length > 0;
   }
-  if (!form) return false;
-  return dialogSession.get("__dirty_" + id) === true || form.dataset.dirty === "1";
+  const dialog = document.getElementById(id);
+  return dialog?.dataset.dirty === "1";
 }
 function markDirty(e) {
   const dialog = e.target.closest("dialog");
@@ -619,31 +622,54 @@ function renderLedger() {
   const t = state.trip;
   const expenses = t.expenses || [];
   const ledger = computeLedger(expenses, t.participants);
+  const validPersonIds = new Set((t.participants || []).map((p) => p.id));
+  // 与 computeLedger 完全同口径：过滤无效成员，空分摊沿用「全员均摊」；至少一笔有效分摊人数 > 1 才算有共同花费。
+  const hasShared = expenses.some((e) => {
+    const split = new Set((Array.isArray(e.splitBetween) ? e.splitBetween : []).filter((id) => validPersonIds.has(id)));
+    return (split.size || validPersonIds.size) > 1;
+  });
+  const allPersonal = expenses.length > 0 && !hasShared;
   const categories = Object.entries(ledger.categoryTotals).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
   const currencyChips = Object.entries(ledger.totalByCurrency).filter(([, v]) => v.cents > 0).map(([code, v]) => `<span class="currency-chip">${esc(currencyOf(code).name)} ${esc(formatMoney(v.cents, code))}</span>`).join("");
   const legend = categories.map(([name, cents]) => { const c = getCategory(name); return `<span><i style="background:${c.color}"></i>${esc(name)} ${(ledger.totalCnyCents ? cents / ledger.totalCnyCents * 100 : 0).toFixed(0)}%</span>`; }).join("");
   const bar = categories.map(([name, cents]) => `<span style="width:${Math.max(1, cents / Math.max(1, ledger.totalCnyCents) * 100).toFixed(2)}%;background:${getCategory(name).color}"></span>`).join("");
   const side = expenses.length
-    ? `<div class="eyebrow">SPENDING MIX</div><p>${esc(getPeopleLabel())}的共同花费，按类别拆开看。</p><div class="category-bar">${bar}</div><div class="category-legend">${legend}</div>`
+    ? allPersonal
+      ? `<div class="eyebrow">SPENDING MIX · 花费构成</div><p>当前记录的旅行花费，按类别拆开看。</p><div class="category-bar">${bar}</div><div class="category-legend">${legend}</div>`
+      : `<div class="eyebrow">SPENDING MIX</div><p>${esc(getPeopleLabel())}的共同花费，按类别拆开看。</p><div class="category-bar">${bar}</div><div class="category-legend">${legend}</div>`
     : `<div class="eyebrow">HOW IT WORKS</div><p>记下谁付了钱、这笔钱由谁一起分。系统会自动算出垫付、应承担和谁欠谁。</p><button type="button" class="btn btn-small btn-cream" data-action="add-expense">${icon("plus")}记下第一笔</button>`;
   const peopleHtml = ledger.balances.map((p) => {
     const netClass = p.netCents > 0 ? "positive" : p.netCents < 0 ? "negative" : "zero";
-    const netText = p.netCents > 0 ? `应收 ${formatCny(p.netCents)}` : p.netCents < 0 ? `应付 ${formatCny(-p.netCents)}` : "已两清";
+    const hasActivity = p.paidCents > 0 || p.owedCents > 0;
+    const netText = p.netCents > 0 ? `应收 ${formatCny(p.netCents)}`
+      : p.netCents < 0 ? `应付 ${formatCny(-p.netCents)}`
+        : allPersonal ? (hasActivity ? "个人承担 · 无需收付" : "暂无收付") : "已两清";
+    const roleText = p.netCents > 0 ? "垫付得比较多"
+      : p.netCents < 0 ? "待还一点给对方"
+        : allPersonal ? (hasActivity ? "个人承担" : "暂无收付") : "当前不用收付";
     return `<div class="person-card" style="--person:${esc(p.color)};--person-soft:${esc(p.soft)}">
-      <div class="person-head"><span class="avatar" aria-hidden="true" style="background:${esc(p.color)}">${esc(initials(p.name))}</span><div><div class="person-name">${esc(p.name)}</div><div class="person-role">${p.netCents > 0 ? "垫付得比较多" : p.netCents < 0 ? "待还一点给对方" : "当前不用收付"}</div></div></div>
+      <div class="person-head"><span class="avatar" aria-hidden="true" style="background:${esc(p.color)}">${esc(initials(p.name))}</span><div><div class="person-name">${esc(p.name)}</div><div class="person-role">${roleText}</div></div></div>
       <div class="person-lines"><div><span>已垫付</span><b>${formatCny(p.paidCents)}</b></div><div><span>应承担</span><b>${formatCny(p.owedCents)}</b></div></div>
       <div class="net-line ${netClass}">${netText}</div>
     </div>`;
   }).join("");
   let settleHtml = "";
   if (!expenses.length) settleHtml = `<div class="settled">${icon("wallet")}还没有花费。记下第一笔，谁欠谁马上算给你看。</div>`;
-  else if (!ledger.settlement.length) settleHtml = `<div class="settled">${icon("check")}你们目前彼此两清。</div>`;
+  else if (!ledger.settlement.length) settleHtml = allPersonal
+    ? `<div class="settled personal-settled">${icon("wallet")}<span>当前账目均为个人承担，没有需要互相转账的金额。</span></div>`
+    : `<div class="settled">${icon("check")}<span>你们目前彼此两清。</span></div>`;
   else {
     settleHtml = `<div class="transfer-list">` + ledger.settlement.map((tr) => {
       const from = getPerson(tr.from), to = getPerson(tr.to);
       return `<div class="transfer"><span class="from"><span class="avatar" aria-hidden="true" style="background:${esc(from.color)}">${esc(initials(from.name))}</span>${esc(from.name)}</span><span class="transfer-arrow">付给${icon("arrow")}</span><span class="to"><span class="avatar" aria-hidden="true" style="background:${esc(to.color)}">${esc(initials(to.name))}</span>${esc(to.name)}</span><strong>${formatCny(tr.amountCents)}</strong></div>`;
     }).join("") + `</div>`;
   }
+  const settleTitle = !ledger.settlement.length && allPersonal ? "结清说明" : "这样结清最简单";
+  const settleSub = ledger.settlement.length
+    ? "只显示最少的转账步骤。谁「付给」谁，直接照这个转。"
+    : allPersonal
+      ? "当前账目均为个人承担，不生成互相转账。"
+      : expenses.length ? "当前没有需要互相转账的欠款。" : "记下第一笔后，这里会列出最少的转账步骤。";
 
   const catOptions = [...new Set(["全部", ...CATEGORIES.map((c) => c.name), ...expenses.map((e) => e.category)])];
   const payerIds = t.participants.map((p) => p.id);
@@ -652,13 +678,13 @@ function renderLedger() {
 
   $("#ledgerContent").innerHTML = `
     <div class="total-card">
-      <div><div class="eyebrow">TOTAL SPENT · 总花费</div><div class="total-amount">${bigMoney(ledger.totalCnyCents)}</div><p class="total-meta">共 ${expenses.length} 笔花费 · 折算为人民币</p>${currencyChips ? `<div class="currency-chips">${currencyChips}</div>` : ""}</div>
+      <div><div class="eyebrow">TOTAL SPENT · 总花费</div><div class="total-amount">${bigMoney(ledger.totalCnyCents)}</div><p class="total-meta">共 ${expenses.length} 笔花费${allPersonal ? " · 均为个人承担" : ""} · 折算为人民币</p>${currencyChips ? `<div class="currency-chips">${currencyChips}</div>` : ""}</div>
       <div class="total-side">${side}</div>
     </div>
     <div class="section-mini-title">两个人的账 <small>点上方「记一笔」可随时记账</small></div>
     <div class="people-grid">${peopleHtml}</div>
     <div class="settle-panel">
-      <div class="panel"><h3>这样结清最简单</h3><p class="panel-sub">只显示最少的转账步骤。谁「付给」谁，直接照这个转。</p>${settleHtml}</div>
+      <div class="panel"><h3>${settleTitle}</h3><p class="panel-sub">${settleSub}</p>${settleHtml}</div>
       <div class="panel guide"><h3>记账小提示</h3><p>• 付款人是实际掏钱的人；分摊人是一起承担这笔钱的人。</p><p>• 只给其中一个人买的东西，分摊只勾那一个人。</p><p>• 对方手机上记一笔，你的页面几秒内就会同步。</p></div>
     </div>
     <div class="ledger-list-head">
@@ -695,12 +721,13 @@ function expenseRow(e) {
   const effSplit = split.length ? split : allIds;
   const isEven = effSplit.length === allIds.length && allIds.every((id) => effSplit.includes(id));
   const splitText = isEven ? "两人均摊" : effSplit.length === 1 ? `仅${effSplit.map((id) => getPerson(id).name).join("")}` : `${effSplit.map((id) => getPerson(id).name).join("、")}分摊`;
+  const splitClass = effSplit.length === 1 ? "personal" : "shared";
   const originalCents = Math.round(Number(e.amount) * 100);
   const sub = e.currency === "CNY" ? "人民币" : `≈ ${formatCny(e.cnyCents)}`;
   return `<div class="expense-row" role="button" tabindex="0" data-edit-expense="${esc(e.id)}" style="--cat:${c.color};--cat-soft:${c.soft};--payer:${p.textColor || "#3B554F"};--payer-soft:${esc(p.soft)}">
     <div class="cat-icon">${esc(c.glyph)}</div>
     <div class="expense-main"><div class="expense-title">${esc(e.title)}</div>${e.note ? `<div class="expense-note">${esc(e.note)}</div>` : ""}</div>
-    <div class="expense-meta"><span>${esc(dateShort(e.date))}</span><span class="payer-chip">${esc(p.name)}付</span><span>${esc(splitText)}</span></div>
+    <div class="expense-meta"><span>${esc(dateShort(e.date))}</span><span class="payer-chip">${esc(p.name)}付</span><span class="split-chip ${splitClass}" title="${splitClass === "personal" ? "个人承担" : "共同分摊"}">${esc(splitText)}</span></div>
     <div class="expense-amount"><b>${esc(formatMoney(originalCents, e.currency))}</b><small>${esc(sub)}</small></div>
     <span class="row-edit-hint" aria-hidden="true">${icon("chevron")}</span>
   </div>`;
@@ -721,12 +748,24 @@ function updateExpensePreview() {
   const amount = $("#expenseAmount").value.trim();
   const rate = currency === "CNY" ? 1 : $("#expenseRate").value.trim();
   const split = $$("#splitPicker input:checked").map((x) => x.value);
+  const preview = $("#splitPreview");
+  if (!amount) {
+    preview.textContent = "输入金额并选择币种，自动折算人民币";
+    preview.classList.remove("preview-invalid");
+    preview.classList.add("preview-guidance");
+    return { ok: false, error: "" };
+  }
   const v = validateExpenseInput({ amount, currency, rate, splitBetween: split });
-  if (!v.ok) { $("#splitPreview").innerHTML = `<span>${esc(v.error)}</span>`; $("#splitPreview").classList.toggle("preview-invalid", Boolean(amount)); return v; }
-  $("#splitPreview").classList.remove("preview-invalid");
+  if (!v.ok) {
+    preview.innerHTML = `<span>${esc(v.error)}</span>`;
+    preview.classList.remove("preview-guidance");
+    preview.classList.add("preview-invalid");
+    return v;
+  }
+  preview.classList.remove("preview-invalid", "preview-guidance");
   const symbol = currencyOf(currency).symbol;
   const breakdown = split.map((id) => `${getPerson(id).name} ${formatCny(v.shares[id])}`).join(" · ");
-  $("#splitPreview").innerHTML = `${symbol}${esc(amount)}${currency !== "CNY" ? ` × ${esc(String(rate))} = ` : " = "}<b>${formatCny(v.cnyCents)}</b><br><span>${split.length === 1 ? "由一人承担" : esc(breakdown)}</span>`;
+  preview.innerHTML = `${symbol}${esc(amount)}${currency !== "CNY" ? ` × ${esc(String(rate))} = ` : " = "}<b>${formatCny(v.cnyCents)}</b><br><span>${split.length === 1 ? "由一人承担" : esc(breakdown)}</span>`;
   return v;
 }
 function openExpenseModal(id = null, trigger = null) {
@@ -1004,6 +1043,13 @@ function populatePhotoDaySelect(select, selectedId = "") {
   select.value = days.some((d) => d.id === selectedId) ? selectedId : "";
 }
 
+function syncUploadSubmitState() {
+  const btn = $("#uploadSubmitBtn");
+  if (!btn) return;
+  btn.disabled = uploadBusy || selectedFiles.length === 0;
+  if (!uploadBusy && selectedFiles.length === 0) btn.textContent = "上传并放进相册";
+}
+
 function openPhotoUpload(trigger = null) {
   if (uploadBusy) { notify("上一批照片还在上传中，请稍等它传完再开新的", "error"); return; }
   selectedPhotosForRetry = null;
@@ -1014,8 +1060,7 @@ function openPhotoUpload(trigger = null) {
   $("#photoLocation").value = days[0]?.city || "";
   $("#uploadProgress").classList.add("hidden");
   $("#progressBar").style.width = "0%";
-  $("#uploadSubmitBtn").disabled = false;
-  $("#uploadSubmitBtn").textContent = "上传并放进相册";
+  syncUploadSubmitState();
   openDialog("photoUploadDialog", trigger);
   markClean("photoUploadDialog");
 }
@@ -1024,6 +1069,7 @@ function clearPhotoPick() {
   for (const u of pickUrls) URL.revokeObjectURL(u);
   pickUrls = []; selectedFiles = [];
   renderPickList();
+  syncUploadSubmitState();
 }
 function renderPickList(failedNames = new Set()) {
   for (const u of pickUrls) URL.revokeObjectURL(u);
@@ -1050,6 +1096,7 @@ function pickFiles(fileList) {
   const tooMany = combined.length > MAX_FILES_PER_BATCH;
   selectedFiles = combined.slice(0, MAX_FILES_PER_BATCH);
   renderPickList();
+  syncUploadSubmitState();
   markDirty({ target: $("#photoInput") });
   if (skipped.length) notify(`已忽略 ${skipped.length} 个非 JPG/PNG/WebP 文件${skipped[0] ? "（如 " + skipped[0] + "）" : ""}`, "error", "photoUploadDialog");
   else if (tooMany) notify(`每批最多上传 ${MAX_FILES_PER_BATCH} 张，多出的部分未加入`, "error", "photoUploadDialog");
@@ -1164,7 +1211,7 @@ async function submitPhotoUpload(e) {
   } finally {
     uploadBusy = false;
     uploadAbort = null;
-    $("#uploadSubmitBtn").disabled = false;
+    syncUploadSubmitState();
     syncModalLockClass();
   }
 }
@@ -1295,9 +1342,25 @@ function resolveConfirm(value) {
 }
 
 /* ---------------- 导航与事件绑定 ---------------- */
-function setActiveTabFromHash() {
+function tabFromHash() {
   const raw = (location.hash || "#itinerary").replace(/^#\/?/, "");
-  const tab = ["itinerary", "ledger", "photos"].includes(raw) ? raw : "itinerary";
+  return ["itinerary", "ledger", "photos"].includes(raw) ? raw : "itinerary";
+}
+function scrollToInstant(y) {
+  const root = document.documentElement;
+  const prev = root.style.scrollBehavior;
+  root.style.scrollBehavior = "auto";
+  window.scrollTo(0, Math.max(0, y));
+  root.style.scrollBehavior = prev;
+}
+function restoreTabScroll(tab) {
+  const y = scrollByTab[tab] || 0;
+  scrollToInstant(y);
+  requestAnimationFrame(() => { if (activeTab === tab) scrollToInstant(y); });
+}
+function setActiveTabFromHash() {
+  const tab = tabFromHash();
+  activeTab = tab;
   for (const view of $$(".view")) view.classList.toggle("hidden", view.id !== "view-" + tab);
   for (const link of $$(".tab-link")) {
     const active = link.dataset.tab === tab;
@@ -1320,8 +1383,14 @@ function setActiveTabFromHash() {
 function bindEvents() {
   window.addEventListener("hashchange", () => {
     if (/^#(?:k|invite)=/.test(location.hash)) { boot({ force: true }); return; }
+    const target = tabFromHash();
+    if (activeTab !== target) {
+      scrollByTab[activeTab] = window.scrollY;
+      setActiveTabFromHash();
+      restoreTabScroll(target);
+      return;
+    }
     setActiveTabFromHash();
-    window.scrollTo({ top: 0, behavior: prefersMotionSafeBehavior() });
   });
   // 多标签页 token 变化：仅当确实变了才重启会话，绝不把新 token 抹掉。
   window.addEventListener("storage", (e) => {
@@ -1477,6 +1546,7 @@ function bindEvents() {
     const btn = e.target.closest("[data-remove-file]"); if (!btn || uploadBusy) return;
     selectedFiles.splice(Number(btn.dataset.removeFile), 1);
     renderPickList();
+    syncUploadSubmitState();
   });
   $("#photoDay").addEventListener("change", () => {
     const d = state.trip.days.find((x) => x.id === $("#photoDay").value);
