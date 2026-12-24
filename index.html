@@ -32,10 +32,10 @@
     })();
   </script>
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
-  <link rel="manifest" href="manifest.webmanifest?v=20261225a">
-  <link rel="apple-touch-icon" sizes="180x180" href="assets/apple-touch-icon-180.png?v=20261225a">
+  <link rel="manifest" href="manifest.webmanifest?v=20261225b">
+  <link rel="apple-touch-icon" sizes="180x180" href="assets/apple-touch-icon-180.png?v=20261225b">
   <!-- 资源版本：每次更新前端时同时修改这里的 ?v= 与 sw.js 的 VERSION（见 README）。 -->
-  <link rel="stylesheet" href="styles.css?v=20261225a">
+  <link rel="stylesheet" href="styles.css?v=20261225b">
 </head>
 <body>
   <svg class="svg-sprite" aria-hidden="true" focusable="false">
@@ -78,6 +78,14 @@
       <h1>只属于你们的<br>旅行手记</h1>
       <p id="gateMessage">打开你们的专属邀请链接，就能一起写下每一趟旅行。</p>
       <div id="gateAction" class="gate-action"></div>
+      <!-- 仅主屏幕 Web App 在无可用邀请令牌时显示：iOS 的 Web App 与 Safari 本地存储相互独立，需要在这里粘贴一次原邀请链接。 -->
+      <form id="gateImportForm" class="gate-import hidden" novalidate>
+        <label class="gate-import-label" for="gateInviteInput">首次在主屏幕打开，关联一次邀请</label>
+        <input id="gateInviteInput" class="gate-import-input" type="password" inputmode="url" enterkeyhint="go" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="粘贴完整邀请链接" aria-describedby="gateInviteHelp gateInviteError">
+        <button type="submit" class="btn btn-ink gate-import-submit">打开手记</button>
+        <p id="gateInviteHelp" class="gate-import-help">长按输入框选择「粘贴」。邀请只保存在这台设备，Safari 里的邀请不会自动带过来。</p>
+        <p id="gateInviteError" class="gate-import-error hidden" role="alert"></p>
+      </form>
       <p class="gate-foot">没有公开主页 · 不会被搜索到 · 只有持链接的人能进入</p>
     </div>
   </section>
@@ -486,7 +494,7 @@
       apply();
     })();
   </script>
-  <script src="config.js?v=20261225a"></script>
-  <script type="module" src="app.js?v=20261225a"></script>
+  <script src="config.js?v=20261225b"></script>
+  <script type="module" src="app.js?v=20261225b"></script>
 </body>
 </html>

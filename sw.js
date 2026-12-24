@@ -2,7 +2,7 @@
  * Every static asset URL is versioned from index.html (?v=...); bump VERSION together with APP_BUILD and index.html.
  * API calls are cross-origin and intentionally pass straight through the browser (never cached here).
  */
-const VERSION = "20261225a";
+const VERSION = "20261225b";
 const PREFIX = "tripjournal-shell-";
 const CACHE = `${PREFIX}${VERSION}`;
 const ASSETS = [

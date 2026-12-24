@@ -1210,3 +1210,23 @@ p.modal-alert{margin-top:10px;margin-left:0;margin-right:0}
   .btn:hover,.day-card:hover,.expense-row:hover,.photo-card:hover,.trip-card:hover,.quick-link:hover,.fab-add:hover{transform:none}
   .expense-row:hover .row-edit-hint{transform:none}
 }
+
+/* ==========================================================================
+   Home-screen Web App invite association (shown only when standalone storage
+   has no token). Regular Safari / desktop keep their original gate unchanged.
+   ========================================================================== */
+.gate-import{display:grid;gap:9px;margin:20px auto 0;max-width:390px;text-align:left}
+.gate-import.hidden{display:none}
+.gate-import-label{display:block;font-size:13px;font-weight:700;line-height:1.5;color:var(--ink)}
+.gate-import-input{display:block;width:100%;min-width:0;min-height:48px;padding:12px 13px;border:1px solid #d8cfbf;border-radius:12px;background:#fffefb;color:var(--ink);font-size:16px;line-height:1.4;outline:none}
+.gate-import-input::placeholder{color:#858b80;font-size:13px;opacity:1}
+.gate-import-input:focus{border-color:var(--teal);box-shadow:0 0 0 3px rgba(23,108,105,.10)}
+.gate .gate-import-submit{width:100%;min-height:46px;white-space:normal}
+.gate .gate-import-help{max-width:none;margin:0;color:var(--muted);font-size:11.5px;line-height:1.6}
+.gate .gate-import-error{max-width:none;margin:0;padding:8px 10px;border-radius:10px;background:#fbe9e0;color:#9d3a2b;font-size:12px;line-height:1.55}
+.gate.has-import .gate-card{padding-top:34px;padding-bottom:30px}
+@media (max-width:720px){
+  .gate.has-import{padding:18px 14px calc(18px + env(safe-area-inset-bottom,0px));overscroll-behavior:contain}
+  .gate.has-import .gate-card{padding:30px 22px 26px;border-radius:28px}
+  .gate.has-import .gate-foot{margin-top:18px!important}
+}

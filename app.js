@@ -1,15 +1,15 @@
 import {
   CATEGORIES, CURRENCY_META, currencyOf, formatMoney, formatCny,
   computeLedger, validateExpenseInput, isValidCalendarDate, parseScheduleInput,
-} from "./js/finance.js?v=20261225a";
+} from "./js/finance.js?v=20261225b";
 import {
   esc, icon, parseYmd, dateShort, weekdayOf, initials, getTheme, getLunar, prefersReducedMotion,
-} from "./js/ui.js?v=20261225a";
+} from "./js/ui.js?v=20261225b";
 import {
   MOODS, moodOf, ymdLocal, isValidYmd, listTripDates, tripPhase, compareTripsForHome,
   getNextFlight, getPendingStays, getDayView, daysBetween, tripStats,
-} from "./js/v2-model.js?v=20261225a";
-import { createApiClient } from "./js/api.js?v=20261225a";
+} from "./js/v2-model.js?v=20261225b";
+import { createApiClient } from "./js/api.js?v=20261225b";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -20,7 +20,7 @@ const MAX_FILES_PER_BATCH = 20;
 const HOME_HASH = "#/trips";
 const LEGACY_TRIP_ID = "malaysia2027";
 const TRIP_TABS = ["overview", "itinerary", "days", "ledger", "photos"];
-const APP_BUILD = "20261225a"; // 与 index.html 的 ?v=、sw.js 的 VERSION 同步递增（见 README）
+const APP_BUILD = "20261225b"; // 与 index.html 的 ?v=、sw.js 的 VERSION 同步递增（见 README）
 
 const api = createApiClient({ baseUrl: API_BASE, getToken: () => token });
 
@@ -209,6 +209,39 @@ function getPeopleLabel() {
 }
 function isArchived() { return state?.trip?.status === "archived"; }
 function isMobileViewport() { return window.matchMedia("(max-width: 720px)").matches; }
+function isStandaloneMode() {
+  try { return navigator.standalone === true || window.matchMedia("(display-mode: standalone)").matches === true; } catch (_) { return false; }
+}
+/**
+ * 主屏幕 Web App 的本地存储与 Safari 分离，首次在 Web App 中打开时读不到 Safari 里的邀请 token。
+ * 允许粘贴完整邀请链接（#k= / #invite=）或 20–200 位 URL 安全 token；这里只提取，不记录、不放进地址栏。
+ */
+function extractInviteToken(raw) {
+  let text = String(raw == null ? "" : raw).replace(/[\u200B-\u200D\uFEFF]/g, "").trim();
+  if (!text) return "";
+  const urlMatch = text.match(/https?:\/\/[^\s<>"']+/i);
+  if (urlMatch) {
+    try { text = new URL(urlMatch[0]).hash || ""; } catch (_) { return ""; }
+  }
+  const m = /(?:^|[#&])(?:k|invite)=([A-Za-z0-9_%-]{20,300})/.exec(text);
+  let candidate = m ? m[1] : text;
+  try { candidate = decodeURIComponent(candidate); } catch (_) { /* keep raw; validation below decides */ }
+  return /^[A-Za-z0-9_-]{20,200}$/.test(candidate) ? candidate : "";
+}
+/** 只在主屏幕 Web App 没有可用 token 时展示邀请关联表单；普通 Safari / 桌面不显示。 */
+function setGateImport(visible, error = "") {
+  const form = $("#gateImportForm");
+  if (!form) return;
+  form.classList.toggle("hidden", !visible);
+  $("#gate")?.classList.toggle("has-import", !!visible);
+  const input = $("#gateInviteInput");
+  const err = $("#gateInviteError");
+  if (err) { err.textContent = error; err.classList.toggle("hidden", !error); }
+  if (input) {
+    input.setAttribute("aria-invalid", error ? "true" : "false");
+    if (!visible) input.value = "";
+  }
+}
 function prefersMotionSafeBehavior() { return prefersReducedMotion() || isMobileViewport() ? "auto" : "smooth"; }
 /** 弹窗打开后浏览器自动聚焦输入框时，不应顺带滚动整张页面（iOS Safari 尤其敏感）。 */
 function focusQuietly(el) { if (!el) return; try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); } }
@@ -517,6 +550,8 @@ function showGate(message, kind = "idle") {
   $("#shell").classList.add("hidden");
   $("#gate").classList.remove("hidden");
   $("#gateMessage").textContent = message;
+  const standalone = isStandaloneMode();
+  setGateImport(standalone && (kind === "idle" || kind === "invalid"));
   const action = $("#gateAction");
   action.innerHTML = "";
   if (kind === "loading") {
@@ -525,8 +560,10 @@ function showGate(message, kind = "idle") {
     const b = document.createElement("button"); b.type = "button"; b.className = "btn btn-ink"; b.textContent = "重新连接";
     b.addEventListener("click", () => boot({ force: true })); action.appendChild(b);
   } else if (kind === "invalid") {
-    const b = document.createElement("button"); b.type = "button"; b.className = "btn btn-line"; b.textContent = "打开新的邀请链接";
-    b.addEventListener("click", () => { window.location.href = window.location.pathname + window.location.search; }); action.appendChild(b);
+    if (!standalone) {
+      const b = document.createElement("button"); b.type = "button"; b.className = "btn btn-line"; b.textContent = "打开新的邀请链接";
+      b.addEventListener("click", () => { window.location.href = window.location.pathname + window.location.search; }); action.appendChild(b);
+    }
   }
 }
 
@@ -570,7 +607,12 @@ async function boot({ force = false } = {}) {
     persistToken(token);
     replaceHash(HOME_HASH);
   }
-  if (!token) { showGate("打开你们专属的邀请链接，就能一起写下每一趟旅行。"); return; }
+  if (!token) {
+    showGate(isStandaloneMode()
+      ? "这个主屏幕入口还没有关联邀请。粘贴原邀请链接，就能继续打开你们的手记。"
+      : "打开你们专属的邀请链接，就能一起写下每一趟旅行。");
+    return;
+  }
   try { localStorage.setItem(TOKEN_KEY, token); } catch (_) {} // 首次打开后记住设备，免每次重发链接
   if (!tripList.length && !state) showGate("正在打开只属于你们的旅行手记…", "loading");
   setSync("syncing", "连接中");
@@ -2885,6 +2927,29 @@ function bindEvents() {
     if (e.key !== TOKEN_KEY) return;
     if (e.newValue && e.newValue !== token) { persistToken(e.newValue); boot({ force: true }); }
   });
+  // 主屏幕 Web App 首次打开 / 失效后重新关联：从粘贴的完整邀请链接提取 token，只落本机存储与 Authorization 头。
+  const gateImportForm = $("#gateImportForm");
+  if (gateImportForm) {
+    const gateInviteInput = $("#gateInviteInput");
+    gateImportForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const nextToken = extractInviteToken(gateInviteInput?.value || "");
+      if (!nextToken) {
+        setGateImport(true, "没有识别到有效邀请。请复制完整的邀请链接（包含 #k= 或 #invite= 的部分）再粘贴一次。");
+        focusQuietly(gateInviteInput);
+        return;
+      }
+      if (gateInviteInput) gateInviteInput.value = "";
+      setGateImport(false);
+      token = nextToken;
+      persistToken(token);
+      replaceHash(HOME_HASH);
+      boot();
+    });
+    gateInviteInput?.addEventListener("input", () => {
+      if (gateInviteInput.getAttribute("aria-invalid") === "true") setGateImport(true, "");
+    });
+  }
   document.addEventListener("visibilitychange", () => { if (!document.hidden && token && !syncInFlight) { clearTimeout(syncTimer); void poll(); } });
   window.addEventListener("online", () => { if (token && !syncInFlight) { clearTimeout(syncTimer); void poll(); } });
   window.addEventListener("offline", () => setSync("offline"));
@@ -3168,6 +3233,8 @@ function setupServiceWorker() {
     let reloading = false;
     const reloadWhenSafe = () => {
       if (reloading) return;
+      // 新版已通过网络优先加载；邀请表单可见时不要刷新，避免打断用户刚在主屏幕粘贴邀请。
+      if ($("#gateImportForm") && !$("#gateImportForm").classList.contains("hidden")) return;
       // 有未提交表单/正在上传时不打断用户，等回到空闲再刷新到新版本。
       if (document.hidden || document.querySelector("dialog[open]") || isMutating || uploadBusy) { setTimeout(reloadWhenSafe, 1500); return; }
       reloading = true; location.reload();
