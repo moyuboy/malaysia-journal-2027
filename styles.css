@@ -484,15 +484,20 @@ p.modal-alert{margin-top:10px;margin-left:0;margin-right:0}
   .section-heading{align-items:flex-start;flex-wrap:wrap;gap:12px;margin-bottom:19px}
   .section-heading h2{font-size:28px}
   .section-heading p{font-size:12.5px}
-  /* 手机行程卡：顶部横向日期带，正文拿满宽度，不再挤断「腊月廿五」 */
+  /* 手机行程卡：顶部横向日期带，正文拿满宽度。
+     左侧「DAY 01 + 日期」垂直居中；右侧月份独占一行，星期与农历在下一行同字号右对齐。
+     不用不同字号基线对齐，也不继承桌面竖排的 margin-top，避免卡头七上八下。 */
   .day-card{display:flex;flex-direction:column;border-radius:20px}
-  .day-rail{flex-direction:row;align-items:center;justify-content:space-between;gap:10px;padding:10px 15px;border-right:0;border-bottom:1px solid var(--line-soft);background:var(--city-soft,#f7ede8)}
-  .rail-day-badge{flex-direction:row;align-items:baseline;gap:8px}
-  .day-index{font-size:10px;margin-bottom:0}
-  .day-num{font-size:28px}
-  .rail-date-meta{flex-direction:row;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
-  .day-month{font-size:11.5px}.day-week{font-size:11px;color:var(--ink-soft)}
-  .lunar-tag{margin-top:0;padding:0 6px;font-size:10.5px;white-space:nowrap}
+  .day-rail{flex-direction:row;align-items:center;justify-content:space-between;gap:10px;padding:11px 15px 11px 17px;border-right:0;border-bottom:1px solid var(--line-soft);background:var(--city-soft,#f7ede8)}
+  .rail-day-badge{flex-direction:row;align-items:center;gap:7px;flex:0 0 auto;min-width:0}
+  .day-index{font-size:9.5px;line-height:1;letter-spacing:.14em;margin:0;padding:4px 6px 3px;border-radius:6px;background:color-mix(in srgb,var(--city,#b85c3e) 10%,transparent);white-space:nowrap}
+  .day-num{font-size:30px;line-height:.9;letter-spacing:-.025em}
+  .rail-date-meta{display:grid;grid-template-columns:auto auto;justify-content:end;justify-items:start;align-items:center;column-gap:6px;row-gap:3px;min-width:0;flex:0 1 auto}
+  .day-month{grid-column:1 / -1;justify-self:end;margin:0;font-size:12px;line-height:1.25;font-weight:700;color:var(--ink-soft);white-space:nowrap}
+  .day-week,.lunar-tag{margin:0;font-family:var(--sans);font-size:11px;line-height:1.35;font-weight:500;color:var(--muted);white-space:nowrap}
+  .day-week{grid-column:1;grid-row:2}
+  .lunar-tag{grid-column:2;grid-row:2;padding:0;border:0;border-radius:0;background:none}
+  .lunar-tag::before{content:"·";margin-right:6px}
   .day-main{padding:14px 15px 16px}
   .day-card h3{font-size:22px;margin-top:5px}
   .day-summary{font-size:12.5px;margin-bottom:13px}

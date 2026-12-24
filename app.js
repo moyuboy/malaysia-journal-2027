@@ -1,15 +1,15 @@
 import {
   CATEGORIES, CURRENCY_META, currencyOf, formatMoney, formatCny,
   computeLedger, validateExpenseInput, isValidCalendarDate, parseScheduleInput,
-} from "./js/finance.js?v=20261225b";
+} from "./js/finance.js?v=20261225c";
 import {
   esc, icon, parseYmd, dateShort, weekdayOf, initials, getTheme, getLunar, prefersReducedMotion,
-} from "./js/ui.js?v=20261225b";
+} from "./js/ui.js?v=20261225c";
 import {
   MOODS, moodOf, ymdLocal, isValidYmd, listTripDates, tripPhase, compareTripsForHome,
   getNextFlight, getPendingStays, getDayView, daysBetween, tripStats,
-} from "./js/v2-model.js?v=20261225b";
-import { createApiClient } from "./js/api.js?v=20261225b";
+} from "./js/v2-model.js?v=20261225c";
+import { createApiClient } from "./js/api.js?v=20261225c";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -20,7 +20,7 @@ const MAX_FILES_PER_BATCH = 20;
 const HOME_HASH = "#/trips";
 const LEGACY_TRIP_ID = "malaysia2027";
 const TRIP_TABS = ["overview", "itinerary", "days", "ledger", "photos"];
-const APP_BUILD = "20261225b"; // 与 index.html 的 ?v=、sw.js 的 VERSION 同步递增（见 README）
+const APP_BUILD = "20261225c"; // 与 index.html 的 ?v=、sw.js 的 VERSION 同步递增（见 README）
 
 const api = createApiClient({ baseUrl: API_BASE, getToken: () => token });
 
