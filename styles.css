@@ -1179,3 +1179,34 @@ p.modal-alert{margin-top:10px;margin-left:0;margin-right:0}
   .trip-tab{padding:8px 11px}
   .member-pill{max-width:140px}
 }
+
+/* ==========================================================================
+   Mobile Safari / iOS Home-Screen stability (mobile only; desktop >= 721px untouched)
+   - No inherited smooth scrolling or fixed pseudo backgrounds while touch scrolling.
+   - No backdrop-filter on fixed/sticky chrome (avoids iOS repaint/flicker/jitter).
+   - Suppress sticky :hover transforms on touch screens (they otherwise leave cards lifted).
+   - Suppress rubber-band / pull-to-refresh drift where supported (iOS 16+).
+   ========================================================================== */
+@media (max-width:720px){
+  html{scroll-behavior:auto}
+  html,body{overscroll-behavior:none}
+  body{-webkit-text-size-adjust:100%}
+  /* Fixed full-screen dot overlay forces an extra compositor layer on iOS; use the plain paper tone. */
+  body:before{display:none}
+  /* Fixed translucent/blurred bars are a known source of Safari scroll shimmer. Mobile uses solid paper. */
+  .topbar{background:#f7f2e8;-webkit-backdrop-filter:none;backdrop-filter:none}
+  .tabs-mobile{background:#fbf7ee;-webkit-backdrop-filter:none;backdrop-filter:none}
+  .gate-card{background:#fffdf8;-webkit-backdrop-filter:none;backdrop-filter:none}
+  dialog.modal::backdrop{-webkit-backdrop-filter:none;backdrop-filter:none;background:rgba(12,37,35,.5)}
+  /* Horizontal date scroller should not chain its gesture to the document. */
+  .daily-strip{overscroll-behavior:contain;-webkit-overflow-scrolling:auto}
+  .modal-body,.photo-view-body{overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+  /* Stop accidental double-tap zoom / delayed click on controls without disabling pinch zoom. */
+  a,button,label,summary,select,[role="button"]{touch-action:manipulation}
+}
+
+@media (hover:none) and (pointer:coarse){
+  /* iOS keeps :hover on the last tapped element. Transform-only hover feedback makes cards visibly bob. */
+  .btn:hover,.day-card:hover,.expense-row:hover,.photo-card:hover,.trip-card:hover,.quick-link:hover,.fab-add:hover{transform:none}
+  .expense-row:hover .row-edit-hint{transform:none}
+}

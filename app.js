@@ -1,15 +1,15 @@
 import {
   CATEGORIES, CURRENCY_META, currencyOf, formatMoney, formatCny,
   computeLedger, validateExpenseInput, isValidCalendarDate, parseScheduleInput,
-} from "./js/finance.js";
+} from "./js/finance.js?v=20261225a";
 import {
   esc, icon, parseYmd, dateShort, weekdayOf, initials, getTheme, getLunar, prefersReducedMotion,
-} from "./js/ui.js";
+} from "./js/ui.js?v=20261225a";
 import {
   MOODS, moodOf, ymdLocal, isValidYmd, listTripDates, tripPhase, compareTripsForHome,
   getNextFlight, getPendingStays, getDayView, daysBetween, tripStats,
-} from "./js/v2-model.js";
-import { createApiClient } from "./js/api.js";
+} from "./js/v2-model.js?v=20261225a";
+import { createApiClient } from "./js/api.js?v=20261225a";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -20,6 +20,7 @@ const MAX_FILES_PER_BATCH = 20;
 const HOME_HASH = "#/trips";
 const LEGACY_TRIP_ID = "malaysia2027";
 const TRIP_TABS = ["overview", "itinerary", "days", "ledger", "photos"];
+const APP_BUILD = "20261225a"; // 与 index.html 的 ?v=、sw.js 的 VERSION 同步递增（见 README）
 
 const api = createApiClient({ baseUrl: API_BASE, getToken: () => token });
 
@@ -207,7 +208,10 @@ function getPeopleLabel() {
   return ps.length === 2 ? `${ps[0].name}和${ps[1].name}` : "我们";
 }
 function isArchived() { return state?.trip?.status === "archived"; }
-function prefersMotionSafeBehavior() { return prefersReducedMotion() ? "auto" : "smooth"; }
+function isMobileViewport() { return window.matchMedia("(max-width: 720px)").matches; }
+function prefersMotionSafeBehavior() { return prefersReducedMotion() || isMobileViewport() ? "auto" : "smooth"; }
+/** 弹窗打开后浏览器自动聚焦输入框时，不应顺带滚动整张页面（iOS Safari 尤其敏感）。 */
+function focusQuietly(el) { if (!el) return; try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); } }
 
 /**
  * 弹窗内的报错必须用内联提示：普通 fixed toast 在 <dialog> 的 top layer 下会被完全遮挡。
@@ -264,7 +268,7 @@ function unlockBody() {
     lockBodyScrollY = null;
     document.body.classList.remove("modal-open");
     document.body.style.top = "";
-    window.scrollTo({ top: y, left: 0, behavior: "instant" });
+    scrollToInstant(y);
   }
 }
 function syncModalLockClass() {
@@ -285,7 +289,7 @@ function openDialog(id, trigger = null) {
   const s = ++dialogSeq;
   dialogSession.set(id, s);
   clearAlert(id);
-  if (!d.open) d.showModal();
+  if (!d.open) { lockBody(); d.showModal(); }
   syncModalLockClass();
   return s;
 }
@@ -402,7 +406,7 @@ function ensureMember() {
   return new Promise((resolve) => {
     memberResolver = resolve;
     openDialog("memberDialog", document.activeElement);
-    setTimeout(() => $("#memberChoices button")?.focus(), 40);
+    setTimeout(() => focusQuietly($("#memberChoices button")), 40);
   });
 }
 function resolveMemberPick(id) {
@@ -1815,7 +1819,7 @@ function openDayModal(id = null, trigger = null, opts = {}) {
   $("#deleteDayBtn").classList.toggle("hidden", !day);
   const session = openDialog("dayDialog", trigger);
   markClean("dayDialog");
-  setTimeout(() => $(day ? "#dayTitle" : "#dayCity").focus(), 40);
+  setTimeout(() => focusQuietly($(day ? "#dayTitle" : "#dayCity")), 40);
   return session;
 }
 
@@ -2086,7 +2090,7 @@ function openExpenseModal(id = null, trigger = null, opts = {}) {
   syncRateLock(); updateExpensePreview();
   openDialog("expenseDialog", trigger);
   markClean("expenseDialog");
-  setTimeout(() => $(exp ? "#expenseAmount" : "#expenseTitle").focus(), 40);
+  setTimeout(() => focusQuietly($(exp ? "#expenseAmount" : "#expenseTitle")), 40);
 }
 function syncRateLock() {
   const isCny = $("#expenseCurrency").value === "CNY";
@@ -2752,7 +2756,7 @@ function openNewTripDialog(trigger = null) {
   updateNewTripHint();
   openDialog("newTripDialog", trigger);
   markClean("newTripDialog");
-  setTimeout(() => $("#newTripTitle").focus(), 40);
+  setTimeout(() => focusQuietly($("#newTripTitle")), 40);
 }
 async function submitNewTrip(e) {
   e.preventDefault();
@@ -3141,6 +3145,9 @@ function bindEvents() {
 
   if (window.visualViewport) {
     window.visualViewport.addEventListener("resize", () => {
+      // 手机键盘布局由 index.html <head> 的防抖 vv 监听 + CSS --vv-height 统一管理；
+      // 这里只保留桌面端原有行为，避免两套监听互相写 inline maxHeight 导致弹窗来回伸缩。
+      if (isMobileViewport()) return;
       const openForm = $("dialog[open] .modal-form");
       if (openForm) openForm.style.maxHeight = `${Math.max(260, window.visualViewport.height - 16)}px`;
     });
@@ -3148,5 +3155,35 @@ function bindEvents() {
 }
 
 /* ---------------- start ---------------- */
+function isMobileLikeDevice() {
+  return window.matchMedia("(max-width: 720px), (max-width: 960px) and (hover: none) and (pointer: coarse)").matches;
+}
+/** 手机端启用网络优先 Service Worker：每次打开/恢复时拿最新 HTML/JS/CSS，离线时回退到上一版缓存。桌面端不注册。 */
+function setupServiceWorker() {
+  if (!("serviceWorker" in navigator) || !isMobileLikeDevice()) return;
+  const secure = location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1";
+  if (!secure) return;
+  window.addEventListener("load", () => {
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloading = false;
+    const reloadWhenSafe = () => {
+      if (reloading) return;
+      // 有未提交表单/正在上传时不打断用户，等回到空闲再刷新到新版本。
+      if (document.hidden || document.querySelector("dialog[open]") || isMutating || uploadBusy) { setTimeout(reloadWhenSafe, 1500); return; }
+      reloading = true; location.reload();
+    };
+    navigator.serviceWorker.addEventListener("controllerchange", () => { if (hadController) reloadWhenSafe(); });
+    navigator.serviceWorker.register(`./sw.js?v=${APP_BUILD}`, { scope: "./", updateViaCache: "none" }).then((reg) => {
+      if (!reg || typeof reg.update !== "function") return; // e.g. service workers disabled by browser policy
+      const check = () => { if (document.hidden) return; reg.update().catch(() => {}); };
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) check(); });
+      window.addEventListener("pageshow", check);
+      window.addEventListener("online", check);
+      window.setInterval(check, 5 * 60 * 1000);
+    }).catch(() => {});
+  });
+}
+try { if (isMobileViewport() && "scrollRestoration" in history) history.scrollRestoration = "manual"; } catch (_) {}
+setupServiceWorker();
 bindEvents();
 boot();
