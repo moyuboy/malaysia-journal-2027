@@ -112,6 +112,15 @@ export function decimalPlaces(value) {
   return dot === -1 ? 0 : s.length - dot - 1;
 }
 
+/** 已通过格式校验的十进制数 → 放大 10^places 的 BigInt；不使用二进制浮点数。 */
+export function decimalToScaledBigInt(value, places) {
+  const m = /^(\d+)(?:\.(\d+))?$/.exec(String(value));
+  if (!m) throw new RangeError("不是有效的非负十进制数");
+  const fraction = m[2] || "";
+  if (fraction.length > places) throw new RangeError("小数位数超过定点精度");
+  return BigInt(m[1] + fraction.padEnd(places, "0"));
+}
+
 /**
  * 与后端完全一致的金额/汇率校验与计算（预览与提交共用，不会“预览¥0.00、提交却400”）。
  * 返回 { ok, error, amount, amountCents, cnyCents, rate, shares }。
@@ -123,7 +132,8 @@ export function validateExpenseInput({ amount, currency, rate, splitBetween }) {
   if (!Number.isFinite(a) || a <= 0) return { ok: false, error: "请输入正确的金额（大于 0）" };
   if (a > 1_000_000) return { ok: false, error: "单笔金额不能超过 1,000,000" };
   if (decimalPlaces(amount) > 2) return { ok: false, error: "金额最多保留 2 位小数" };
-  const amountCents = Math.round(a * 100);
+  const amountCentsBig = decimalToScaledBigInt(typeof rawAmount === "string" ? rawAmount : String(rawAmount), 2);
+  const amountCents = Number(amountCentsBig);
   if (!Number.isSafeInteger(amountCents) || amountCents < 1) return { ok: false, error: "金额至少为 0.01" };
 
   let r = 1;
@@ -134,7 +144,9 @@ export function validateExpenseInput({ amount, currency, rate, splitBetween }) {
     if (!Number.isFinite(r) || r <= 0) return { ok: false, error: "请输入正确的汇率（大于 0）" };
     if (r > 1000) return { ok: false, error: "汇率数值超出合理范围（上限 1000）" };
   }
-  const cnyCents = currency === "CNY" ? amountCents : Math.round(amountCents * r);
+  // 金额是整数分、汇率最多四位小数：用整数乘除再做半分向上，避免 150×1.63 被浮点误差舍成 244。
+  const rateUnits = currency === "CNY" ? 10000n : decimalToScaledBigInt(typeof rate === "string" ? rate : String(rate), 4);
+  const cnyCents = currency === "CNY" ? amountCents : Number((amountCentsBig * rateUnits + 5000n) / 10000n);
   if (!Number.isSafeInteger(cnyCents) || cnyCents < 1) return { ok: false, error: "折算后不足 1 分，请调整金额或汇率" };
   const split = [...new Set(splitBetween || [])];
   if (!split.length) return { ok: false, error: "请至少选择一位分摊人", cnyCents };

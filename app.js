@@ -1,15 +1,17 @@
 import {
   CATEGORIES, CURRENCY_META, currencyOf, formatMoney, formatCny,
   computeLedger, validateExpenseInput, isValidCalendarDate, parseScheduleInput,
-} from "./js/finance.js?v=20261225c";
+} from "./js/finance.js?v=20261225d";
 import {
   esc, icon, parseYmd, dateShort, weekdayOf, initials, getTheme, getLunar, prefersReducedMotion,
-} from "./js/ui.js?v=20261225c";
+} from "./js/ui.js?v=20261225d";
 import {
   MOODS, moodOf, ymdLocal, isValidYmd, listTripDates, tripPhase, compareTripsForHome,
   getNextFlight, getPendingStays, getDayView, daysBetween, tripStats,
-} from "./js/v2-model.js?v=20261225c";
-import { createApiClient } from "./js/api.js?v=20261225c";
+} from "./js/v2-model.js?v=20261225d";
+import { createApiClient } from "./js/api.js?v=20261225d";
+import { daySnapshot, expenseSnapshot, noteSnapshot, peopleSnapshot, photoMetaSnapshot } from "./js/conflict.js?v=20261225d";
+import { attachStableScheduleIds, scheduleCheckinImpact } from "./js/schedule-identity.js?v=20261225d";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -20,7 +22,7 @@ const MAX_FILES_PER_BATCH = 20;
 const HOME_HASH = "#/trips";
 const LEGACY_TRIP_ID = "malaysia2027";
 const TRIP_TABS = ["overview", "itinerary", "days", "ledger", "photos"];
-const APP_BUILD = "20261225c"; // 与 index.html 的 ?v=、sw.js 的 VERSION 同步递增（见 README）
+const APP_BUILD = "20261225d"; // 与 index.html 的 ?v=、sw.js 的 VERSION 同步递增（见 README）
 
 const api = createApiClient({ baseUrl: API_BASE, getToken: () => token });
 
@@ -76,6 +78,8 @@ let editingDaySchedule = [];
 let lastTrigger = null; // 记录触发弹窗的 DOM 目标，关闭后恢复焦点
 let lastTriggerKey = null; // 触发入口的稳定标识（哪条账/哪一天/哪张照片），重绘后据此找回新节点
 let restoreFocusTimer = null;
+const dialogBases = new Map(); // dialogId -> 打开时的可编辑内容快照
+const conflictOverrides = new Map(); // dialogId -> 用户明确确认覆盖的远端内容快照
 
 // 每日小记草稿：key = `${tripId}:${date}` → { note, mood, dirty }。只存在当前页面内存，切换 trip/日期不污染。
 const drafts = new Map();
@@ -481,6 +485,8 @@ function closeAllDialogsForce() {
 function clearSensitiveCache() {
   photoUrls.clear();
   photoRetryCount.clear();
+  dialogBases.clear();
+  conflictOverrides.clear();
   for (const img of $$("img[data-photo-src]")) clearPhotoRetryTimer(img);
   clearMediaQueue();
   clearPhotoPick();
@@ -735,6 +741,7 @@ async function refreshAfterConflict(dialogId) {
     const { data, reqToken: returned } = await api.getTripState(tripId);
     if (epoch !== viewEpoch || tripId !== activeTripId || returned !== token || reqToken !== token) return;
     applyState(data, { silent: true });
+    reconcileOpenDialogReferences();
     setSync("synced");
   } catch (err) {
     if (epoch !== viewEpoch) return;
@@ -778,6 +785,85 @@ function reconcileOpenDialogReferences() {
     notify("这笔账目刚被另一方删除，保存前请确认要作为新账目记一笔还是取消。", "error", "expenseDialog");
     $("#deleteExpenseBtn").classList.add("hidden");
   }
+  refreshOpenDialogConflicts();
+}
+
+const DIALOG_CONFLICT_INFO = {
+  dayDialog: { label: "这一天的安排", confirm: "覆盖这一天", note: "直接保存会覆盖对方刚修改的标题、时间线或提醒。" },
+  expenseDialog: { label: "这笔账目", confirm: "覆盖这笔账", note: "直接保存会覆盖对方刚修改的金额、类别、日期或说明。" },
+  photoViewDialog: { label: "这张照片的备注", confirm: "覆盖照片备注", note: "直接保存会覆盖对方刚修改的日期、地点或备注。" },
+  peopleDialog: { label: "共享成员称呼", confirm: "覆盖称呼", note: "直接保存会覆盖对方刚修改的称呼。" },
+};
+const DIALOG_FORMS = { dayDialog: "dayForm", expenseDialog: "expenseForm", photoViewDialog: "photoMetaForm", peopleDialog: "peopleForm" };
+
+/** 当前远端实体指纹；目标已删除时返回空串，交给原有的「已删除、另存为新记录」流程。 */
+function dialogEntitySnapshot(dialogId) {
+  const trip = state?.trip;
+  if (!trip) return "";
+  if (dialogId === "dayDialog") return editingDayId ? daySnapshot(trip.days?.find((day) => day.id === editingDayId)) : "";
+  if (dialogId === "expenseDialog") return editingExpenseId ? expenseSnapshot(trip.expenses?.find((expense) => expense.id === editingExpenseId)) : "";
+  if (dialogId === "photoViewDialog") return editingPhotoId ? photoMetaSnapshot(trip.photos?.find((photo) => photo.id === editingPhotoId)) : "";
+  if (dialogId === "peopleDialog") return peopleSnapshot(trip.participants);
+  return "";
+}
+function dialogHasConflict(dialogId) {
+  const base = dialogBases.get(dialogId);
+  const current = dialogEntitySnapshot(dialogId);
+  return Boolean(base && current && current !== base && conflictOverrides.get(dialogId) !== current);
+}
+function conflictHostFor(dialogId) {
+  const form = document.getElementById(DIALOG_FORMS[dialogId] || "");
+  if (!form) return null;
+  let host = form.querySelector(".conflict-panel");
+  if (!host) {
+    host = document.createElement("div");
+    host.className = "conflict-panel hidden";
+    host.setAttribute("role", "alert");
+    const alertEl = form.querySelector(".modal-alert");
+    if (alertEl) form.insertBefore(host, alertEl); else form.querySelector(".modal-foot")?.before(host);
+  }
+  return host;
+}
+function hideDialogConflict(dialogId) {
+  const host = conflictHostFor(dialogId);
+  if (host) { host.classList.add("hidden"); host.replaceChildren(); delete host.dataset.for; }
+}
+/** 轮询/保存时更新冲突条；同一远端版本只画一次，避免轮询反复重建按钮、打断键盘焦点。 */
+function refreshDialogConflict(dialogId) {
+  if (!dialogHasConflict(dialogId)) { hideDialogConflict(dialogId); return; }
+  const host = conflictHostFor(dialogId);
+  const current = dialogEntitySnapshot(dialogId);
+  if (!host || host.dataset.for === current) return;
+  const info = DIALOG_CONFLICT_INFO[dialogId];
+  host.dataset.for = current;
+  host.innerHTML = `<p><b>${esc(info.label)}已被另一位成员修改。</b> ${esc(info.note)}</p><div class="conflict-actions"><button type="button" class="btn btn-ink btn-small" data-conflict-action="reload" data-conflict-dialog="${dialogId}">载入最新版本</button><button type="button" class="btn btn-line btn-small" data-conflict-action="overwrite" data-conflict-dialog="${dialogId}">${esc(info.confirm)}</button></div>`;
+  host.classList.remove("hidden");
+}
+function refreshOpenDialogConflicts() {
+  for (const id of Object.keys(DIALOG_CONFLICT_INFO)) {
+    if (document.getElementById(id)?.open) refreshDialogConflict(id); else hideDialogConflict(id);
+  }
+}
+function reloadDialogFromLatest(dialogId) {
+  const key = dialogId === "dayDialog" ? editingDayId : dialogId === "expenseDialog" ? editingExpenseId : dialogId === "photoViewDialog" ? editingPhotoId : null;
+  if (dialogId === "peopleDialog") { closeDialog(dialogId, { force: true }); openPeopleModal(); return; }
+  if (!key) return;
+  closeDialog(dialogId, { force: true });
+  if (dialogId === "dayDialog") openDayModal(key);
+  else if (dialogId === "expenseDialog") openExpenseModal(key);
+  else if (dialogId === "photoViewDialog") void openPhotoView(key);
+}
+async function handleDialogConflictAction(dialogId, action) {
+  if (!state || !Object.hasOwn(DIALOG_CONFLICT_INFO, dialogId)) return;
+  const snapshot = dialogEntitySnapshot(dialogId);
+  if (!snapshot) return;
+  if (action === "reload") { reloadDialogFromLatest(dialogId); return; }
+  if (action !== "overwrite" || !dialogHasConflict(dialogId)) return;
+  const ok = await askConfirm("用我的版本覆盖？", `${DIALOG_CONFLICT_INFO[dialogId].label}刚被另一位成员修改。确认后，对方的新修改会被你当前表单里的内容替换。`, DIALOG_CONFLICT_INFO[dialogId].confirm);
+  if (!ok || !state || dialogEntitySnapshot(dialogId) !== snapshot) { refreshDialogConflict(dialogId); return; }
+  conflictOverrides.set(dialogId, snapshot);
+  refreshDialogConflict(dialogId);
+  document.getElementById(DIALOG_FORMS[dialogId])?.requestSubmit();
 }
 
 /* ---------------- 路由：只读写 location.hash，地址始终是 pathname + search + hash ---------------- */
@@ -1418,14 +1504,43 @@ function savedMoodOf(view) { return typeof view?.log?.mood === "string" ? view.l
 function dailyDraftFor(view) {
   const key = dailyDraftKey(activeTripId, view.date);
   let d = drafts.get(key);
-  if (!d || typeof d !== "object") d = { note: "", mood: "", dirty: false };
-  if (!d.dirty) { d.note = savedNoteOf(view); d.mood = savedMoodOf(view); }
+  if (!d || typeof d !== "object") d = { note: "", mood: "", dirty: false, base: noteSnapshot(view.log) };
+  if (typeof d.base !== "string") d.base = noteSnapshot(view.log);
+  // 远端恰好变成本地草稿时没有分歧，直接视为已同步；否则未保存的草稿保留原基线，供冲突对照。
+  if (d.dirty && noteSnapshot(d) === noteSnapshot(view.log)) d.dirty = false;
+  if (!d.dirty) { d.note = savedNoteOf(view); d.mood = savedMoodOf(view); d.base = noteSnapshot(view.log); delete d.overwriteFor; }
   if (typeof d.note !== "string") d.note = "";
   if (typeof d.mood !== "string") d.mood = "";
   drafts.set(key, d);
   return d;
 }
 function dailyIsDirty(d, view) { return d.note !== savedNoteOf(view) || d.mood !== savedMoodOf(view); }
+function dailyHasConflict(d, view) {
+  const current = noteSnapshot(view.log);
+  return Boolean(d.dirty && d.base !== current && d.overwriteFor !== current);
+}
+function handleDailyConflictAction(action) {
+  const view = currentDailyView();
+  if (!view) return;
+  const d = dailyDraftFor(view);
+  if (action === "reload") {
+    d.note = savedNoteOf(view); d.mood = savedMoodOf(view); d.dirty = false; d.base = noteSnapshot(view.log); delete d.overwriteFor;
+    dailyNotice = "已载入远端最新小记。";
+    renderDaily();
+    return;
+  }
+  if (action !== "overwrite" || !dailyHasConflict(d, view)) return;
+  const target = noteSnapshot(view.log);
+  const tripId = activeTripId, date = view.date, epoch = viewEpoch, key = dailyDraftKey(tripId, date);
+  askConfirm("用我的版本覆盖？", "对方刚更新了这一天的正文或心情。确认后，对方的新小记会被你当前输入框里的草稿替换。", "覆盖远端小记").then((ok) => {
+    if (!ok || !state || epoch !== viewEpoch || activeTripId !== tripId || route.name !== "trip" || route.tab !== "days" || route.date !== date) return;
+    const latestView = getDayView(state.trip, date);
+    const latestDraft = drafts.get(key) || dailyDraftFor(latestView);
+    if (noteSnapshot(latestView.log) !== target) { renderDaily(); return; }
+    latestDraft.overwriteFor = target;
+    void saveDailyNote();
+  });
+}
 function logAttribution(log) {
   if (!log) return "";
   const parts = [];
@@ -1513,12 +1628,14 @@ function dailyPhotosHtml(view, writable, date) {
   </section>`;
 }
 
-function dailyNoteHtml(view, draft, writable, archived, rel) {
+function dailyNoteHtml(view, draft, writable, archived, rel, hasConflict = false) {
   const charCount = Array.from(draft.note).length;
+  const remoteMoodLabel = moodOf(savedMoodOf(view))?.label || "";
   const moods = MOODS.map((m) => `<button type="button" class="mood-chip${draft.mood === m.id ? " active" : ""}" data-mood="${esc(m.id)}" aria-pressed="${draft.mood === m.id}" ${writable ? "" : "disabled"}><span aria-hidden="true">${esc(m.emoji)}</span>${esc(m.label)}</button>`).join("");
   const placeholder = writable ? "今天最想记住的是什么？" : archived ? "已归档 · 只读" : "出发前预览，到了那天再来写。";
   return `<section class="daily-block daily-note-block" aria-label="小记与心情">
     <div class="daily-block-head"><h4>${icon("note")} 小记 · 心情</h4><span id="dailyNoteStatus" class="daily-note-status">${view.log ? esc(logAttribution(view.log)) : "还没写"}</span></div>
+    ${hasConflict ? `<div class="daily-conflict" role="alert"><p><b>这一天的小记已被另一位成员修改。</b>你的草稿还在输入框里，尚未覆盖对方。先看清对方当前保存的版本，再决定载入或覆盖。</p><div class="conflict-remote"><small>对方当前版本${remoteMoodLabel ? ` · 心情「${esc(remoteMoodLabel)}」` : ""}</small><div>${savedNoteOf(view) ? esc(savedNoteOf(view)) : "（对方正文为空）"}</div></div><div class="conflict-actions"><button type="button" class="btn btn-ink btn-small" data-daily-conflict="reload">载入对方版本</button><button type="button" class="btn btn-line btn-small" data-daily-conflict="overwrite">用我的版本保存</button></div></div>` : ""}
     <label class="sr-only" for="dailyNote">当天的小记</label>
     <textarea id="dailyNote" class="daily-note-input" maxlength="2000" rows="5" placeholder="${placeholder}" aria-describedby="dailyNoteCount" ${writable ? "" : "disabled"}>${esc(draft.note)}</textarea>
     <div class="daily-note-meta"><span id="dailyNoteCount" class="daily-note-count">${charCount} / 2000</span><span class="daily-note-saved" id="dailyNoteSaved">${draft.dirty ? "" : (moodOf(draft.mood) ? `心情 · ${esc(moodOf(draft.mood).label)}` : "")}</span></div>
@@ -1605,7 +1722,7 @@ function renderDaily() {
       ${dailyTimelineHtml(view, date, writable)}
       ${dailyExpensesHtml(view, writable)}
       ${dailyPhotosHtml(view, writable, date)}
-      ${dailyNoteHtml(view, draft, writable, archived, rel)}
+      ${dailyNoteHtml(view, draft, writable, archived, rel, dailyHasConflict(draft, view))}
     </article>`);
   if (focusSnap) {
     const noteEl = $("#dailyNote");
@@ -1656,6 +1773,8 @@ function onDailyNoteInput(e) {
   const d = dailyDraftFor(view);
   d.note = e.target.value;
   d.dirty = dailyIsDirty(d, view);
+  delete d.overwriteFor;
+  if (!d.dirty) { d.base = noteSnapshot(view.log); $("#dailyContent .daily-conflict")?.remove(); }
   clearDailyNotice();
   updateDailyDirtyUi();
 }
@@ -1665,6 +1784,8 @@ function onMoodPick(id) {
   const d = dailyDraftFor(view);
   d.mood = d.mood === id ? "" : id;
   d.dirty = dailyIsDirty(d, view);
+  delete d.overwriteFor;
+  if (!d.dirty) { d.base = noteSnapshot(view.log); $("#dailyContent .daily-conflict")?.remove(); }
   for (const btn of $$("#dailyContent [data-mood]")) {
     const on = btn.dataset.mood === d.mood;
     btn.classList.toggle("active", on);
@@ -1706,18 +1827,32 @@ async function saveDailyNote() {
   const d = dailyDraftFor(view);
   d.dirty = dailyIsDirty(d, view);
   if (!d.dirty) return;
+  if (dailyHasConflict(d, view)) {
+    renderDaily();
+    notify("这一天的小记刚被另一位成员修改，请先选择「载入对方版本」或「用我的版本保存」。", "error");
+    return;
+  }
   if (isMutating) { notify("正在保存上一条，请稍等一秒", "error"); return; }
   const note = d.note, mood = d.mood || "";
   if (Array.from(note).length > 2000) { notify("小记最多 2000 字，请精简一下再保存。", "error"); return; }
   const memberId = await ensureMember();
   if (!memberId) return; // 未选身份：不写、草稿原样保留在页面里
   if (epoch !== viewEpoch || activeTripId !== tripId || route.date !== date) return;
+  // 选署名期间轮询仍会刷新 state：返回后重新核对，不能沿用 await 前的检查结果。
+  const latestView = getDayView(state.trip, date);
+  const refreshedDraft = dailyDraftFor(latestView);
+  if (dailyHasConflict(refreshedDraft, latestView)) {
+    renderDaily();
+    notify("等待选择署名时，小记又被另一位成员修改了。请重新对照并选择如何处理。", "error");
+    return;
+  }
+  if (!refreshedDraft.dirty) return;
   clearDailyNotice();
   const result = await mutate("saveDayNote", { date, note, mood, by: memberId }, "小记已保存");
   if (epoch !== viewEpoch || activeTripId !== tripId) return;
   if (result) {
     const savedView = getDayView(state.trip, date);
-    drafts.set(dailyDraftKey(tripId, date), { note: savedNoteOf(savedView), mood: savedMoodOf(savedView), dirty: false });
+    drafts.set(dailyDraftKey(tripId, date), { note: savedNoteOf(savedView), mood: savedMoodOf(savedView), dirty: false, base: noteSnapshot(savedView.log) });
     dailyNotice = "小记已保存。";
   }
   if (state && route.name === "trip" && route.tab === "days" && route.date === date) renderDaily();
@@ -1736,28 +1871,6 @@ function populateDayFields(day) {
   $("#daySchedule").value = (day.schedule || []).map((s) => (s.time ? `${s.time}｜${s.text}` : s.text)).join("\n");
   $("#dayTip").value = day.tip || "";
 }
-/** 给编辑后的行重新挂上原有 itemId：先完全相同的 (time,text)，再同下标原位修改，最后同文本。新增行不带 itemId。 */
-function attachScheduleItemIds(incoming, existing) {
-  const pool = Array.isArray(existing) ? existing : [];
-  const used = new Set();
-  const result = incoming.map((it) => ({ time: it.time, text: it.text }));
-  result.forEach((it) => {
-    const j = pool.findIndex((e, idx) => !used.has(idx) && e.itemId && e.time === it.time && e.text === it.text);
-    if (j >= 0) { used.add(j); it.itemId = pool[j].itemId; }
-  });
-  result.forEach((it, i) => {
-    if (it.itemId) return;
-    const e = pool[i];
-    if (e && e.itemId && !used.has(i)) { used.add(i); it.itemId = e.itemId; }
-  });
-  result.forEach((it) => {
-    if (it.itemId) return;
-    const j = pool.findIndex((e, idx) => !used.has(idx) && e.itemId && e.text === it.text);
-    if (j >= 0) { used.add(j); it.itemId = pool[j].itemId; }
-  });
-  return result;
-}
-
 function renderDays() {
   if (!state) return;
   const trip = state.trip;
@@ -1859,6 +1972,8 @@ function openDayModal(id = null, trigger = null, opts = {}) {
   }
   $("#dayDate").min = trip.startDate; $("#dayDate").max = trip.endDate;
   $("#deleteDayBtn").classList.toggle("hidden", !day);
+  dialogBases.delete("dayDialog"); conflictOverrides.delete("dayDialog"); hideDialogConflict("dayDialog");
+  if (day) dialogBases.set("dayDialog", daySnapshot(day));
   const session = openDialog("dayDialog", trigger);
   markClean("dayDialog");
   setTimeout(() => focusQuietly($(day ? "#dayTitle" : "#dayCity")), 40);
@@ -1876,6 +1991,7 @@ function onDayDateChange() {
     editingDayId = existing.id;
     editingDaySchedule = (existing.schedule || []).map((s) => ({ ...s }));
     populateDayFields(existing);
+    dialogBases.set("dayDialog", daySnapshot(existing)); conflictOverrides.delete("dayDialog"); hideDialogConflict("dayDialog");
     $("#deleteDayBtn").classList.remove("hidden");
     $("#dayModalTitle").textContent = "编辑这一天";
     $("#dayModalEyebrow").textContent = "EDIT A DAY";
@@ -1897,6 +2013,11 @@ async function submitDay(e) {
     if (!ok || !isCurrentDialogSession("dayDialog", session, targetId)) return;
     targetId = null; editingDayId = null; editingDaySchedule = [];
   }
+  if (targetId && dialogHasConflict("dayDialog")) {
+    refreshDialogConflict("dayDialog");
+    notify("这一天刚被另一位成员修改，请先选择「载入最新版本」或「覆盖这一天」。", "error", "dayDialog");
+    return;
+  }
   const date = $("#dayDate").value;
   const dates = listTripDates(state.trip);
   if (!isValidYmd(date) || !dates.includes(date)) { notify("请选择这趟旅行范围内的有效日期", "error", "dayDialog"); return; }
@@ -1908,7 +2029,9 @@ async function submitDay(e) {
   }
   const sched = parseScheduleInput($("#daySchedule").value);
   if (!sched.ok) { notify(sched.error, "error", "dayDialog"); return; }
-  const schedule = targetId ? attachScheduleItemIds(sched.items, editingDaySchedule) : sched.items;
+  const existingDay = targetId ? state.trip.days.find((d) => d.id === targetId) : null;
+  // 已获明确覆盖授权时也以最新远端 ID 池为准：旧快照里已被对方删掉的 ID 不能提交。
+  const schedule = targetId ? attachStableScheduleIds(sched.items, existingDay?.schedule || editingDaySchedule) : sched.items;
   const day = {
     date, city: $("#dayCity").value.trim(), cityEn: $("#dayCityEn").value.trim(),
     route: $("#dayRoute").value.trim() || $("#dayCity").value.trim(), title: $("#dayTitle").value.trim(),
@@ -1916,7 +2039,16 @@ async function submitDay(e) {
     schedule, tip: $("#dayTip").value.trim(),
   };
   if (targetId) day.id = targetId;
-  const result = await mutate("saveDay", { day }, targetId ? "这一天已更新" : "新的一天已加入行程", "dayDialog");
+  const impact = existingDay ? scheduleCheckinImpact(existingDay, day, state.trip.checkins) : null;
+  if (impact?.clearedCount) {
+    const detail = impact.dateChanged
+      ? `修改日期会清除原日期下的 ${impact.clearedCount} 条打卡（完成 ${impact.byStatus.done}、跳过 ${impact.byStatus.skipped}、延后 ${impact.byStatus.postponed}）。`
+      : `本次修改会替换或删除 ${impact.removedItemCount} 条行程项，并清除这些项目的 ${impact.clearedCount} 条打卡（完成 ${impact.byStatus.done}、跳过 ${impact.byStatus.skipped}、延后 ${impact.byStatus.postponed}）。只有时间和正文都没变的项才会保留打卡。`;
+    const ok = await askConfirm(impact.dateChanged ? "改期会清除原有打卡" : "保存后打卡会变化", `${detail}账本、照片和小记不受影响。`, impact.dateChanged ? "确认改期" : "保存并更新打卡");
+    if (!ok || !isCurrentDialogSession("dayDialog", session, targetId)) return;
+    if (dialogHasConflict("dayDialog")) { refreshDialogConflict("dayDialog"); notify("这一天又被另一位成员修改了，请重新确认。", "error", "dayDialog"); return; }
+  }
+  const result = await mutate("saveDay", { day, scheduleIdentity: "explicit-v2" }, targetId ? "这一天已更新" : "新的一天已加入行程", "dayDialog");
   if (result && isCurrentDialogSession("dayDialog", session)) {
     markClean("dayDialog"); closeDialog("dayDialog", { force: true }); restoreFocusSoon();
   }
@@ -2109,6 +2241,8 @@ function openExpenseModal(id = null, trigger = null, opts = {}) {
   editingExpenseId = id;
   const exp = id ? state.trip.expenses.find((e) => e.id === id) : null;
   if (id && !exp) { notify("这笔账目已不存在", "error"); return; }
+  dialogBases.delete("expenseDialog"); conflictOverrides.delete("expenseDialog"); hideDialogConflict("expenseDialog");
+  if (exp) dialogBases.set("expenseDialog", expenseSnapshot(exp));
   $("#expenseModalTitle").textContent = exp ? "修改这笔花费" : "记一笔花费";
   $("#expenseModalEyebrow").textContent = exp ? "EDIT AN EXPENSE" : "ADD AN EXPENSE";
   $("#deleteExpenseBtn").classList.toggle("hidden", !exp);
@@ -2152,6 +2286,11 @@ async function submitExpense(e) {
     if (!ok || !isCurrentDialogSession("expenseDialog", session, targetId)) return;
     targetId = null; editingExpenseId = null;
   }
+  if (targetId && dialogHasConflict("expenseDialog")) {
+    refreshDialogConflict("expenseDialog");
+    notify("这笔账刚被另一位成员修改，请先选择「载入最新版本」或「覆盖这笔账」。", "error", "expenseDialog");
+    return;
+  }
   const currency = $("#expenseCurrency").value;
   const rawAmount = $("#expenseAmount").value.trim(), rawRate = currency === "CNY" ? 1 : $("#expenseRate").value.trim();
   const splitBetween = $$("#splitPicker input:checked").map((x) => x.value);
@@ -2164,6 +2303,16 @@ async function submitExpense(e) {
   const memberId = await ensureMember();
   if (!memberId) return; // 未选身份：不写，弹窗里的输入原样保留
   if (!isCurrentDialogSession("expenseDialog", session, targetId === null ? null : targetId)) return;
+  // 选署名可能等待数秒，轮询在此期间仍会刷新 state；返回后必须重新核对同一对象是否已变/已删。
+  if (targetId && dialogHasConflict("expenseDialog")) {
+    refreshDialogConflict("expenseDialog");
+    notify("等待选择署名时，这笔账又被修改了。请重新对照并选择如何处理，本次尚未保存。", "error", "expenseDialog");
+    return;
+  }
+  if (targetId && !state.trip.expenses.some((x) => x.id === targetId)) {
+    notify("等待选择署名时，这笔账已被另一位成员删除，本次尚未保存。请重新提交或关闭。", "error", "expenseDialog");
+    return;
+  }
   const expense = {
     title, category: selectedCategory, date,
     amount: v.amount, currency, rate: v.rate, payer: $("#expensePayer").value, splitBetween, note: $("#expenseNote").value.trim(),
@@ -2187,6 +2336,7 @@ async function deleteExpenseById(id, trigger = null) {
 function openPeopleModal(trigger = null) {
   if (!state) return;
   if (isArchived()) { notify("这趟旅行已归档，恢复后才能修改称呼。", "error"); return; }
+  dialogBases.set("peopleDialog", peopleSnapshot(state.trip.participants)); conflictOverrides.delete("peopleDialog"); hideDialogConflict("peopleDialog");
   $("#peopleInputs").innerHTML = state.trip.participants.map((p) => `<label class="people-input-row" style="--person:${esc(p.color)}"><span class="avatar" aria-hidden="true" style="background:${esc(p.color)}">${esc(initials(p.name))}</span><input type="text" data-person-id="${esc(p.id)}" maxlength="12" value="${esc(p.name)}" aria-label="${esc(p.name)}的称呼"><small>共享</small></label>`).join("");
   openDialog("peopleDialog", trigger);
   markClean("peopleDialog");
@@ -2194,6 +2344,11 @@ function openPeopleModal(trigger = null) {
 async function submitPeople(e) {
   e.preventDefault();
   if (!state) return;
+  if (dialogHasConflict("peopleDialog")) {
+    refreshDialogConflict("peopleDialog");
+    notify("共享成员的称呼刚被另一位成员修改，请先选择如何处理。", "error", "peopleDialog");
+    return;
+  }
   const session = dialogSession.get("peopleDialog");
   const inputs = $$("[data-person-id]", $("#peopleInputs"));
   const participants = state.trip.participants.map((p) => ({ id: p.id, name: inputs.find((i) => i.dataset.personId === p.id)?.value.trim() || "" }));
@@ -2549,25 +2704,25 @@ async function submitPhotoUpload(e) {
   const session = dialogSession.get("photoUploadDialog");
   const date = $("#photoDay").value;
   if (date && !listTripDates(state.trip).includes(date)) { notify("所选归日已不在旅行里，请重新选择", "error", "photoUploadDialog"); populatePhotoDaySelect($("#photoDay"), ""); return; }
-  const memberId = await ensureMember();
-  if (!memberId) return; // 未选身份：不上传、保留已选文件与表单
-  if (epoch !== viewEpoch || activeTripId !== tripId || reqToken !== token) return;
-  if (!isCurrentDialogSession("photoUploadDialog", session)) return;
-  const batch = selectedFiles.slice(); // 快照本批，绝不因外部数组变化造成负数计数
-  const meta = { date, uploadedBy: memberId, location: $("#photoLocation").value.trim(), caption: $("#photoCaption").value.trim() };
-
+  // 进函数、任何 await 之前就取得本次上传的独占锁与控制权；每次调用只认自己的 controller。
+  const controller = new AbortController();
   uploadBusy = true;
-  uploadAbort = new AbortController();
+  uploadAbort = controller;
   $("#uploadSubmitBtn").disabled = true;
-  const progress = $("#uploadProgress"); progress.classList.remove("hidden");
-  const progressBar = $("#progressBar"), progressText = $("#progressText");
-  let uploadedCount = 0;
-  const failed = []; // {file, reason}
-  const completedFiles = [];
-
   try {
+    const memberId = await ensureMember();
+    if (!memberId) return; // 未选身份：不上传、保留已选文件与表单
+    if (epoch !== viewEpoch || activeTripId !== tripId || reqToken !== token) return;
+    if (!isCurrentDialogSession("photoUploadDialog", session)) return;
+    const batch = selectedFiles.slice(); // 快照本批，绝不因外部数组变化造成负数计数
+    const meta = { date, uploadedBy: memberId, location: $("#photoLocation").value.trim(), caption: $("#photoCaption").value.trim() };
+    const progress = $("#uploadProgress"); progress.classList.remove("hidden");
+    const progressBar = $("#progressBar"), progressText = $("#progressText");
+    let uploadedCount = 0;
+    const failed = []; // {file, reason}
+    const completedFiles = [];
     for (let i = 0; i < batch.length; i += 1) {
-      if (uploadAbort.signal.aborted) { failed.push({ file: batch[i], reason: "已取消剩余上传" }); for (let j = i + 1; j < batch.length; j += 1) failed.push({ file: batch[j], reason: "未上传" }); break; }
+      if (controller.signal.aborted) { failed.push({ file: batch[i], reason: "已取消剩余上传" }); for (let j = i + 1; j < batch.length; j += 1) failed.push({ file: batch[j], reason: "未上传" }); break; }
       const file = batch[i];
       progressText.textContent = `正在处理第 ${i + 1} / ${batch.length} 张：${file.name}`;
       progressBar.style.width = `${Math.round((uploadedCount / batch.length) * 100)}%`;
@@ -2577,19 +2732,19 @@ async function submitPhotoUpload(e) {
 
       // 409 自动重试：最多 4 次，拉最新 rev 后用同一压缩结果重试（字节不重压缩）。
       let attempt = 0, done = false, lastError = null;
-      while (attempt < 4 && !done && !uploadAbort.signal.aborted) {
+      while (attempt < 4 && !done && !controller.signal.aborted) {
         attempt += 1;
         progressText.textContent = `正在上传第 ${i + 1} / ${batch.length} 张${attempt > 1 ? `（重试 ${attempt - 1}）` : ""}，请别关闭…`;
         progressBar.style.width = `${Math.round(((uploadedCount + 0.2) / batch.length) * 100)}%`;
         try {
-          const { data, reqToken: returned } = await api.uploadPhoto(tripId, currentRev, compressed.blob, { ...meta, width: compressed.width, height: compressed.height }, uploadAbort.signal);
+          const { data, reqToken: returned } = await api.uploadPhoto(tripId, currentRev, compressed.blob, { ...meta, width: compressed.width, height: compressed.height }, controller.signal);
           if (epoch !== viewEpoch || activeTripId !== tripId || returned !== token) { lastError = { code: "ABORTED", message: "会话已更新" }; break; }
           applyState(data, { silent: true, forTripId: tripId });
           setSync("synced");
           uploadedCount += 1; done = true; completedFiles.push(file);
         } catch (err) {
           if (err.code === "ABORTED") { lastError = err; break; }
-          if (err.status === 401) { onAuthLost(token); return; }
+          if (err.status === 401) { onAuthLost(reqToken); return; }
           lastError = err;
           if (err.status === 409) {
             await refreshAfterConflict();
@@ -2626,11 +2781,13 @@ async function submitPhotoUpload(e) {
       notify(`已上传 ${uploadedCount} 张；剩余 ${failed.length} 张未成功（${firstReason}）。文件已为你保留，可直接点下方「重试剩余」按钮，不用关掉重选。`, "error", "photoUploadDialog");
     }
   } finally {
-    if (epoch === viewEpoch) {
+    if (uploadAbort === controller) {
       uploadBusy = false;
       uploadAbort = null;
-      syncUploadSubmitState();
-      syncModalLockClass();
+      if (epoch === viewEpoch) {
+        syncUploadSubmitState();
+        syncModalLockClass();
+      }
     }
   }
 }
@@ -2639,6 +2796,7 @@ async function openPhotoView(id, trigger = null) {
   const photo = state?.trip?.photos?.find((p) => p.id === id);
   if (!photo) return;
   editingPhotoId = id;
+  dialogBases.set("photoViewDialog", photoMetaSnapshot(photo)); conflictOverrides.delete("photoViewDialog"); hideDialogConflict("photoViewDialog");
   const ro = isArchived();
   const session = openDialog("photoViewDialog", trigger);
   const sessionToken = token, epoch = viewEpoch, tripId = activeTripId;
@@ -2664,6 +2822,11 @@ async function submitPhotoMeta(e) {
   e.preventDefault();
   if (!editingPhotoId || !state) return;
   if (isArchived()) { notify("这趟旅行已归档，恢复后才能修改照片备注。", "error", "photoViewDialog"); return; }
+  if (dialogHasConflict("photoViewDialog")) {
+    refreshDialogConflict("photoViewDialog");
+    notify("这张照片的备注刚被另一位成员修改，请先选择如何处理。", "error", "photoViewDialog");
+    return;
+  }
   const targetId = editingPhotoId, session = dialogSession.get("photoViewDialog");
   const date = $("#photoMetaDay").value;
   if (date && !listTripDates(state.trip).includes(date)) { notify("请选择这趟旅行范围内的有效日期。", "error", "photoViewDialog"); return; }
@@ -2981,6 +3144,8 @@ function bindEvents() {
       closeDialog(d.id);
       return;
     }
+    const conflictBtn = e.target.closest("[data-conflict-action]");
+    if (conflictBtn?.dataset.conflictDialog) { void handleDialogConflictAction(conflictBtn.dataset.conflictDialog, conflictBtn.dataset.conflictAction); return; }
     const closeBtn = e.target.closest("[data-close]");
     if (closeBtn) {
       const id = closeBtn.dataset.close;
@@ -2993,6 +3158,7 @@ function bindEvents() {
     dlg.addEventListener("change", markDirty);
     dlg.addEventListener("close", () => {
       syncModalLockClass();
+      dialogBases.delete(dlg.id); conflictOverrides.delete(dlg.id); hideDialogConflict(dlg.id);
       if (dlg.id === "dayDialog") { editingDayId = null; editingDaySchedule = []; markClean("dayDialog"); }
       if (dlg.id === "expenseDialog") { editingExpenseId = null; markClean("expenseDialog"); }
       if (dlg.id === "peopleDialog") markClean("peopleDialog");
@@ -3179,6 +3345,8 @@ function bindEvents() {
 
   // 每日安排（重绘后仍靠委托；输入/心境即时写草稿，不重绘整块）
   $("#dailyContent").addEventListener("click", (e) => {
+    const conflictAction = e.target.closest("[data-daily-conflict]");
+    if (conflictAction) { handleDailyConflictAction(conflictAction.dataset.dailyConflict); return; }
     const fail = e.target.closest(".photo-fail");
     if (fail) { e.preventDefault(); retryFailedPhoto(fail); return; }
     const card = e.target.closest("[data-photo-id]");
@@ -3223,6 +3391,10 @@ function bindEvents() {
 function isMobileLikeDevice() {
   return window.matchMedia("(max-width: 720px), (max-width: 960px) and (hover: none) and (pointer: coarse)").matches;
 }
+function hasUnsavedDailyDraft() {
+  for (const draft of drafts.values()) if (draft?.dirty) return true;
+  return false;
+}
 /** 手机端启用网络优先 Service Worker：每次打开/恢复时拿最新 HTML/JS/CSS，离线时回退到上一版缓存。桌面端不注册。 */
 function setupServiceWorker() {
   if (!("serviceWorker" in navigator) || !isMobileLikeDevice()) return;
@@ -3231,12 +3403,18 @@ function setupServiceWorker() {
   window.addEventListener("load", () => {
     const hadController = !!navigator.serviceWorker.controller;
     let reloading = false;
+    let reloadNoticeShown = false;
     const reloadWhenSafe = () => {
       if (reloading) return;
       // 新版已通过网络优先加载；邀请表单可见时不要刷新，避免打断用户刚在主屏幕粘贴邀请。
       if ($("#gateImportForm") && !$("#gateImportForm").classList.contains("hidden")) return;
-      // 有未提交表单/正在上传时不打断用户，等回到空闲再刷新到新版本。
+      // 弹窗/上传/保存中不打断；正文里的小记没有 dialog，必须检查 drafts 的脏状态。
       if (document.hidden || document.querySelector("dialog[open]") || isMutating || uploadBusy) { setTimeout(reloadWhenSafe, 1500); return; }
+      if (hasUnsavedDailyDraft()) {
+        if (!reloadNoticeShown) { reloadNoticeShown = true; notify("手账新版本已准备好。保存或放弃当前小记修改后会自动刷新。"); }
+        setTimeout(reloadWhenSafe, 1500);
+        return;
+      }
       reloading = true; location.reload();
     };
     navigator.serviceWorker.addEventListener("controllerchange", () => { if (hadController) reloadWhenSafe(); });

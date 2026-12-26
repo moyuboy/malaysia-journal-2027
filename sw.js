@@ -2,7 +2,7 @@
  * Every static asset URL is versioned from index.html (?v=...); bump VERSION together with APP_BUILD and index.html.
  * API calls are cross-origin and intentionally pass straight through the browser (never cached here).
  */
-const VERSION = "20261225c";
+const VERSION = "20261225d";
 const PREFIX = "tripjournal-shell-";
 const CACHE = `${PREFIX}${VERSION}`;
 const ASSETS = [
@@ -14,6 +14,8 @@ const ASSETS = [
   `./js/ui.js?v=${VERSION}`,
   `./js/api.js?v=${VERSION}`,
   `./js/v2-model.js?v=${VERSION}`,
+  `./js/conflict.js?v=${VERSION}`,
+  `./js/schedule-identity.js?v=${VERSION}`,
   `./manifest.webmanifest?v=${VERSION}`,
   "./assets/favicon.svg",
   `./assets/icon-192.png?v=${VERSION}`,
